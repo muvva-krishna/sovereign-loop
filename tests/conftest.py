@@ -16,16 +16,24 @@ from services.mcp_erp.db import configure_database
 
 @pytest.fixture(scope="session", autouse=True)
 def isolated_database(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Path]:
-    """Point DATABASE_URL and Traces to a temporary directory for the test session."""
+    """Point DATABASE_URL, Traces, and in-process backend to an isolated temp directory."""
     db_dir = tmp_path_factory.mktemp("sovereign_db")
     db_file = db_dir / "test_sovereign.db"
     traces_dir = db_dir / "traces"
     traces_dir.mkdir(parents=True, exist_ok=True)
 
-    prev_db = os.environ.get("DATABASE_URL")
-    prev_traces = os.environ.get("TRACES_DIR")
+    prev_env = {
+        "DATABASE_URL": os.environ.get("DATABASE_URL"),
+        "TRACES_DIR": os.environ.get("TRACES_DIR"),
+        "MCP_BACKEND_MODE": os.environ.get("MCP_BACKEND_MODE"),
+        "LLM_MODE": os.environ.get("LLM_MODE"),
+        "AUDIT_HMAC_SECRET": os.environ.get("AUDIT_HMAC_SECRET"),
+    }
     os.environ["DATABASE_URL"] = f"sqlite:///{db_file}"
     os.environ["TRACES_DIR"] = str(traces_dir)
+    os.environ["MCP_BACKEND_MODE"] = "inprocess"
+    os.environ["LLM_MODE"] = "offline"
+    os.environ["AUDIT_HMAC_SECRET"] = ""
     get_settings.cache_clear()
 
     configure_database(os.environ["DATABASE_URL"])
@@ -33,14 +41,11 @@ def isolated_database(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Path
 
     yield db_file
 
-    if prev_db is None:
-        os.environ.pop("DATABASE_URL", None)
-    else:
-        os.environ["DATABASE_URL"] = prev_db
-    if prev_traces is None:
-        os.environ.pop("TRACES_DIR", None)
-    else:
-        os.environ["TRACES_DIR"] = prev_traces
+    for key, prev_val in prev_env.items():
+        if prev_val is None:
+            os.environ.pop(key, None)
+        else:
+            os.environ[key] = prev_val
     get_settings.cache_clear()
     configure_database()
 
@@ -58,5 +63,7 @@ def client(seeded_db: Path) -> Iterator[TestClient]:
     """Provide a FastAPI TestClient backed by the isolated seeded database."""
     from services.gateway.app import app
 
+    app.state.orchestrator = None
     with TestClient(app) as tc:
         yield tc
+    app.state.orchestrator = None

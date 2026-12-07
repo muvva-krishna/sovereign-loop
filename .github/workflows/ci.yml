@@ -29,19 +29,19 @@ jobs:
         run: uv sync --frozen --all-groups
 
       - name: Lint with ruff
-        run: uv run ruff check .
+        run: uv run python -m ruff check .
 
       - name: Type-check with mypy
-        run: uv run mypy contracts dataset services evals tests
+        run: uv run python -m mypy contracts dataset services evals tests
 
       - name: Seed database
         run: uv run python -m dataset.seed
 
-      - name: Run pytest suite
-        run: uv run pytest -v
+      - name: Run pytest suite (unit, E2E, and live remote MCP)
+        run: uv run python -m pytest -q
 
-      - name: Run offline golden evals
-        run: uv run python -m evals.runner --models offline/planner-v1 offline/baseline-lite
+      - name: Run golden eval suite (40 cases, deterministic smoke baselines)
+        run: uv run python -m evals.runner --backend-mode inprocess --models offline/planner-v1 offline/baseline-lite
 
       - name: Upload eval reports
         if: always()

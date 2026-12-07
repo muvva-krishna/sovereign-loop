@@ -104,19 +104,19 @@ _DETECTORS: Sequence[_DetectorSpec] = (
     _DetectorSpec(
         pii_type="ssn",
         replacement="[REDACTED:SSN]",
-        pattern=re.compile(r"\b(?!000|666|9\d{2})\d{3}[- ]?(?!00)\d{2}[- ]?(?!0000)\d{4}\b"),
+        pattern=re.compile(r"\b(?!000|666|9\d{2})\d{3}[- ](?!00)\d{2}[- ](?!0000)\d{4}\b"),
         validator=_ssn_validator,
     ),
     _DetectorSpec(
         pii_type="phone",
         replacement="[REDACTED:PHONE]",
-        pattern=re.compile(r"(?<!\d)(?:\+?91[-.\s]?)?[6-9]\d{4}[-.\s]?\d{5}(?!\d)"),
+        pattern=re.compile(r"(?<!\d)(?<!\d\.)(?:\+?91[-.\s]?)?[6-9]\d{4}[-.\s]?\d{5}(?!\d|\.\d)"),
         validator=_indian_phone_validator,
     ),
     _DetectorSpec(
         pii_type="phone",
         replacement="[REDACTED:PHONE]",
-        pattern=re.compile(r"(?<!\d)(?:\+?1[-.\s]?)?(?:\(?\d{3}\)?[-.\s]?)\d{3}[-.\s]?\d{4}(?!\d)"),
+        pattern=re.compile(r"(?<!\d)(?<!\d\.)(?:\+?1[-.\s]?)?(?:\(?\d{3}\)?[-.\s]?)\d{3}[-.\s]?\d{4}(?!\d|\.\d)"),
         validator=_us_phone_validator,
     ),
 )

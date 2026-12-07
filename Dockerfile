@@ -28,6 +28,6 @@ COPY scripts ./scripts
 
 RUN mkdir -p /app/data /app/data/traces /app/evals/reports
 
-EXPOSE 8000 8101 8102
+EXPOSE 5075 8101 8102
 
-CMD ["uvicorn", "services.gateway.app:app", "--host", "0.0.0.0", "--port", "8000"]
+CMD ["uvicorn", "services.gateway.app:app", "--host", "0.0.0.0", "--port", "5075"]

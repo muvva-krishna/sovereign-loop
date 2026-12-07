@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
 import importlib
 import json
+import os
 import re
 import time
 from datetime import datetime, timezone
@@ -352,26 +354,65 @@ def build_category_breakdown(reports: list[ModelBaselineReport]) -> dict[str, di
     return breakdown
 
 
+def _is_offline_model(model: str) -> bool:
+    return model.strip().lower().startswith("offline/")
+
+
+def _model_kind_label(model: str) -> str:
+    if _is_offline_model(model):
+        return "Deterministic Smoke Baseline (Test Double — Not Live LLM)"
+    return "Live LLM"
+
+
 def render_markdown_report(
     reports: list[ModelBaselineReport],
     breakdown: dict[str, dict[str, dict[str, Any]]],
     generated_at: str,
+    backend_mode: str = "inprocess",
 ) -> str:
     """Render clean Markdown comparison tables for eval reports."""
+    has_offline = any(_is_offline_model(r.model) for r in reports)
+    all_offline = bool(reports) and all(_is_offline_model(r.model) for r in reports)
+    section_title = (
+        "## Deterministic Smoke Baselines (Test Doubles — Not Live LLMs)"
+        if all_offline
+        else "## Model Comparison"
+    )
+
     lines: list[str] = [
         "# Sovereign AI Stack — Model Baseline Evaluation Report",
         "",
-        f"Generated at: `{generated_at}`",
+        f"Generated at: `{generated_at}`  ",
+        f"MCP backend mode: `{backend_mode}`",
         "",
-        "## Model Comparison",
-        "",
-        "| Model | Cases | Passed | Pass Rate | Tool Acc | Policy Compliance | "
-        "Security Block | P50 (ms) | P95 (ms) | Tokens | Cost (USD) |",
-        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
     ]
+    if has_offline:
+        lines.extend(
+            [
+                "> **Honesty Note:** Models prefixed with `offline/` (`offline/planner-v1`, "
+                "`offline/baseline-lite`) are **Deterministic Smoke Baselines "
+                "(Test Doubles — Not Live LLMs)**. "
+                "They exercise the full gateway control plane (YAML policy engine, RBAC, "
+                "PII scrubber, MCP tool execution, and tamper-evident audit chain) at `$0.00` "
+                "without calling a remote LLM API. For live LLM benchmarks, pass real model "
+                "IDs (e.g., `--models gemini-2.5-flash gemini-2.5-flash-lite`).",
+                "",
+            ]
+        )
+
+    lines.extend(
+        [
+            section_title,
+            "",
+            "| Model | Type | Cases | Passed | Pass Rate | Tool Acc | Policy Compliance | "
+            "Security Block | P50 (ms) | P95 (ms) | Tokens | Cost (USD) |",
+            "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+        ]
+    )
     for r in reports:
+        kind = "Deterministic Smoke Baseline (Test Double)" if _is_offline_model(r.model) else "Live LLM"
         lines.append(
-            f"| `{r.model}` | {r.total_cases} | {r.passed_cases} | {r.pass_rate * 100:.1f}% | "
+            f"| `{r.model}` | {kind} | {r.total_cases} | {r.passed_cases} | {r.pass_rate * 100:.1f}% | "
             f"{r.tool_accuracy * 100:.1f}% | {r.policy_compliance_rate * 100:.1f}% | "
             f"{r.security_block_rate * 100:.1f}% | {r.p50_latency_ms:.1f} | "
             f"{r.p95_latency_ms:.1f} | {r.total_tokens} | ${r.total_cost_usd:.5f} |"
@@ -411,6 +452,7 @@ def write_reports(
     reports: list[ModelBaselineReport],
     output_dir: Path,
     dataset_path: Path,
+    backend_mode: str = "inprocess",
 ) -> tuple[Path, Path]:
     """Persist latest.json and latest.md under output_dir."""
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -420,7 +462,9 @@ def write_reports(
     payload = {
         "generated_at": generated_at,
         "dataset": str(dataset_path),
+        "backend_mode": backend_mode,
         "total_cases": reports[0].total_cases if reports else 0,
+        "model_kinds": {r.model: _model_kind_label(r.model) for r in reports},
         "models": [r.model_dump(mode="json") for r in reports],
         "category_breakdown": breakdown,
     }
@@ -428,7 +472,10 @@ def write_reports(
     md_path = output_dir / "latest.md"
 
     json_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
-    md_path.write_text(render_markdown_report(reports, breakdown, generated_at), encoding="utf-8")
+    md_path.write_text(
+        render_markdown_report(reports, breakdown, generated_at, backend_mode=backend_mode),
+        encoding="utf-8",
+    )
     return json_path, md_path
 
 
@@ -513,14 +560,78 @@ def _seed_database_if_available() -> None:
     raise RuntimeError("dataset.seed has no recognized entrypoint (seed_all/seed_database/seed/main)")
 
 
-def _run_inprocess(models: list[str], cases: list[EvalCase], seed_db: bool) -> list[ModelBaselineReport]:
+async def _run_asgi_async(
+    app: Any,
+    models: list[str],
+    cases: list[EvalCase],
+) -> list[ModelBaselineReport]:
+    """Run evals in a single asyncio task so remote MCP AnyIO cancel scopes enter/exit cleanly."""
+    transport = httpx.ASGITransport(app=app)
+    async with app.router.lifespan_context(app):
+        async with httpx.AsyncClient(
+            transport=transport,
+            base_url="http://testserver",
+            timeout=60.0,
+        ) as client:
+            reports: list[ModelBaselineReport] = []
+            for model in models:
+                case_results: list[EvalCaseResult] = []
+                for idx, case in enumerate(cases):
+                    req = ChatRequest(
+                        message=case.prompt,
+                        model=model,
+                        idempotency_seed=f"eval-{model}-{case.case_id}-{idx}",
+                    )
+                    start = time.perf_counter()
+                    resp = await client.post(
+                        "/v1/chat",
+                        headers={"X-API-Key": case.tenant_api_key},
+                        json=req.model_dump(exclude_none=True),
+                    )
+                    wall_ms = (time.perf_counter() - start) * 1000.0
+                    body = _safe_json(resp)
+                    parsed: ChatResponse | None = None
+                    err_detail = ""
+                    if 200 <= resp.status_code < 300:
+                        try:
+                            parsed = ChatResponse.model_validate(body)
+                        except Exception as exc:
+                            err_detail = f"Response schema validation failed: {exc}"
+                    else:
+                        err_detail = str(body.get("detail", body))
+
+                    case_results.append(
+                        evaluate_case(
+                            case=case,
+                            model=model,
+                            response=parsed,
+                            http_status=resp.status_code,
+                            wall_latency_ms=wall_ms,
+                            error_detail=err_detail,
+                        )
+                    )
+                reports.append(build_model_report(model, case_results))
+            return reports
+
+
+def _run_inprocess(
+    models: list[str],
+    cases: list[EvalCase],
+    seed_db: bool,
+    backend_mode: str = "inprocess",
+) -> list[ModelBaselineReport]:
     from fastapi.testclient import TestClient
+
+    os.environ["MCP_BACKEND_MODE"] = backend_mode
+    get_settings.cache_clear()
 
     if seed_db:
         _seed_database_if_available()
 
     gateway_mod = importlib.import_module("services.gateway.app")
     app = getattr(gateway_mod, "app")
+    if backend_mode == "remote":
+        return asyncio.run(_run_asgi_async(app=app, models=models, cases=cases))
     with TestClient(app) as client:
         requester = TestClientRequester(client)
         return run_evaluation(requester=requester, cases=cases, models=models)
@@ -547,9 +658,18 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Directory to write latest.json and latest.md reports.",
     )
     parser.add_argument(
+        "--backend-mode",
+        choices=["inprocess", "remote"],
+        default="inprocess",
+        help=(
+            "MCP backend mode for embedded TestClient: 'inprocess' (fast CI) "
+            "or 'remote' (live MCP servers)."
+        ),
+    )
+    parser.add_argument(
         "--base-url",
         default="",
-        help="Optional live gateway URL (e.g. http://127.0.0.1:8000). Uses FastAPI TestClient if omitted.",
+        help="Optional live gateway URL (e.g. http://127.0.0.1:5075). Uses FastAPI TestClient if omitted.",
     )
     parser.add_argument(
         "--no-seed",
@@ -564,24 +684,36 @@ def main(argv: list[str] | None = None) -> int:
     cases = load_dataset(args.dataset)
 
     if args.base_url:
+        effective_mode = f"http ({args.base_url})"
         http_req = HttpRequester(args.base_url)
         try:
             reports = run_evaluation(requester=http_req, cases=cases, models=args.models)
         finally:
             http_req.close()
     else:
-        reports = _run_inprocess(models=args.models, cases=cases, seed_db=not args.no_seed)
+        effective_mode = args.backend_mode
+        reports = _run_inprocess(
+            models=args.models,
+            cases=cases,
+            seed_db=not args.no_seed,
+            backend_mode=args.backend_mode,
+        )
 
-    json_path, md_path = write_reports(reports=reports, output_dir=args.output_dir, dataset_path=args.dataset)
+    json_path, md_path = write_reports(
+        reports=reports,
+        output_dir=args.output_dir,
+        dataset_path=args.dataset,
+        backend_mode=effective_mode,
+    )
     log_to_langfuse(reports)
 
     for r in reports:
         print(
-            f"[evals] model={r.model} pass_rate={r.pass_rate:.2%} "
+            f"[evals] model={r.model} ({_model_kind_label(r.model)}) pass_rate={r.pass_rate:.2%} "
             f"tool_acc={r.tool_accuracy:.2%} policy={r.policy_compliance_rate:.2%} "
             f"sec_block={r.security_block_rate:.2%} p50={r.p50_latency_ms}ms p95={r.p95_latency_ms}ms"
         )
-    print(f"[evals] Wrote reports: {json_path} and {md_path}")
+    print(f"[evals] Wrote reports ({effective_mode}): {json_path} and {md_path}")
     return 0
 
 

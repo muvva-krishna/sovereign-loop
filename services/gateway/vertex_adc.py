@@ -4,7 +4,8 @@ Adapted from job-intelligence's Vertex ADC architecture:
 - Forces IPv4 socket resolution to prevent 45s IPv6 connect hangs on Linux.
 - Mints bearer access tokens directly from ADC OAuth2 refresh credentials via
   https://oauth2.googleapis.com/token (with gcloud CLI fallback), zero API keys required.
-- Preserves Gemini `thoughtSignature` across multi-round function calling turns.
+- Preserves Gemini `thoughtSignature` per-call (with bounded LRU fallback).
+- Classifies HTTP 400/401/402/403 as `NonRetryableLLMError` (never retried).
 - Computes USD cost directly from Vertex AI `usageMetadata`.
 """
 
@@ -19,6 +20,7 @@ import socket
 import subprocess
 import time
 import uuid
+from collections import OrderedDict
 from pathlib import Path
 from typing import Any
 
@@ -26,6 +28,13 @@ import httpx
 from loguru import logger
 
 from contracts.config import get_settings
+from services.gateway.gemini_api import (
+    NON_RETRYABLE_STATUS_CODES,
+    RETRYABLE_STATUS_CODES,
+    NonRetryableLLMError,
+    sanitize_gemini_schema,
+)
+from services.gateway.prompt_guard import unwrap_untrusted_tool_output
 
 _ORIG_GETADDRINFO = socket.getaddrinfo
 
@@ -66,6 +75,7 @@ NON_GLOBAL_FACTOR = 1.1
 
 _DEFAULT_ADC_PATH = Path.home() / ".config" / "gcloud" / "application_default_credentials.json"
 _DEFAULT_GCLOUD_BIN = Path.home() / "google-cloud-sdk" / "bin" / "gcloud"
+_MAX_SIG_CACHE = 256
 
 
 def is_vertex_gemini_model(model: str | None) -> bool:
@@ -96,7 +106,7 @@ def _to_vertex_tool_name(name: str) -> str:
 def _normalize_model_family(model: str) -> str:
     m = strip_vertex_prefix(model).lower()
     m = re.sub(r"-(?:\d{3}|preview|experimental|latest)$", "", m)
-    return m or "gemini-3.8-flash"
+    return m or "gemini-2.5-flash"
 
 
 def compute_vertex_cost_usd(
@@ -119,11 +129,11 @@ def compute_vertex_cost_usd(
     entry = VERTEX_PRICING_PER_1M.get(family)
     if entry is None:
         if family.endswith("lite"):
-            entry = VERTEX_PRICING_PER_1M["gemini-3.5-flash-lite"]
+            entry = VERTEX_PRICING_PER_1M["gemini-2.5-flash-lite"]
         elif family.endswith("pro"):
-            entry = VERTEX_PRICING_PER_1M["gemini-3.8-pro"]
+            entry = VERTEX_PRICING_PER_1M["gemini-2.5-pro"]
         else:
-            entry = VERTEX_PRICING_PER_1M["gemini-3.8-flash"]
+            entry = VERTEX_PRICING_PER_1M["gemini-2.5-flash"]
 
     today = dt.date.today().isoformat()
     if isinstance(entry.get("post_intro"), dict) and today > str(entry.get("intro_through", "")):
@@ -146,38 +156,6 @@ def compute_vertex_cost_usd(
     return total_tokens, round(cost, 6)
 
 
-def _sanitize_vertex_schema(schema: Any) -> dict[str, Any]:
-    """Normalize JSON Schema dicts for Vertex Gemini functionDeclarations compatibility."""
-    if not isinstance(schema, dict):
-        return {"type": "string"}
-
-    # Handle Pydantic/FastMCP `anyOf: [{"type": "string"}, {"type": "null"}]`
-    if "anyOf" in schema and isinstance(schema["anyOf"], list):
-        non_null = [
-            s for s in schema["anyOf"] if isinstance(s, dict) and s.get("type") != "null"
-        ]
-        chosen = _sanitize_vertex_schema(non_null[0]) if non_null else {"type": "string"}
-        if "description" in schema and "description" not in chosen:
-            chosen["description"] = str(schema["description"])
-        return chosen
-
-    cleaned: dict[str, Any] = {}
-    for key in ("type", "description", "enum", "required"):
-        if key in schema:
-            cleaned[key] = schema[key]
-
-    if "properties" in schema and isinstance(schema["properties"], dict):
-        cleaned["properties"] = {
-            str(k): _sanitize_vertex_schema(v) for k, v in schema["properties"].items()
-        }
-        cleaned.setdefault("type", "object")
-    if "items" in schema and isinstance(schema["items"], dict):
-        cleaned["items"] = _sanitize_vertex_schema(schema["items"])
-
-    cleaned.setdefault("type", "object" if "properties" in cleaned else "string")
-    return cleaned
-
-
 def _vertex_endpoint(project: str, location: str, model: str) -> str:
     bare_model = strip_vertex_prefix(model)
     if location == "global":
@@ -198,7 +176,16 @@ class VertexADCClient:
     def __init__(self) -> None:
         self._token_cache: dict[str, Any] = {"token": "", "expires_at": 0.0}
         self._token_lock = asyncio.Lock()
-        self._thought_signatures: dict[str, str] = {}
+        self._thought_signatures: OrderedDict[str, str] = OrderedDict()
+
+    def _remember_signature(self, call_id: str, signature: str) -> None:
+        if not call_id or not signature:
+            return
+        if call_id in self._thought_signatures:
+            self._thought_signatures.move_to_end(call_id)
+        self._thought_signatures[call_id] = signature
+        while len(self._thought_signatures) > _MAX_SIG_CACHE:
+            self._thought_signatures.popitem(last=False)
 
     def _resolve_adc_path(self) -> Path:
         settings = get_settings()
@@ -206,7 +193,17 @@ class VertexADCClient:
             settings.google_application_credentials
             or os.getenv("GOOGLE_APPLICATION_CREDENTIALS", "")
         ).strip()
-        return Path(env_path) if env_path else _DEFAULT_ADC_PATH
+        if env_path:
+            return Path(env_path)
+        candidates = [
+            _DEFAULT_ADC_PATH,
+            Path(f"/home/{os.getenv('USER', 'krishna')}/.config/gcloud/application_default_credentials.json"),
+            Path("/home/krishna/.config/gcloud/application_default_credentials.json"),
+        ]
+        for candidate in candidates:
+            if candidate.is_file():
+                return candidate
+        return _DEFAULT_ADC_PATH
 
     async def get_access_token(self, *, force_refresh: bool = False) -> str:
         """Mint or return a cached OAuth2 ADC access token (~0.3s via refresh token)."""
@@ -288,7 +285,9 @@ class VertexADCClient:
                 continue
 
             if role == "user":
-                contents.append({"role": "user", "parts": [{"text": str(msg.get("content") or "")}]})
+                contents.append(
+                    {"role": "user", "parts": [{"text": str(msg.get("content") or "")}]}
+                )
                 idx += 1
                 continue
 
@@ -317,8 +316,8 @@ class VertexADCClient:
                             "args": args_obj,
                         }
                     }
-                    sig = self._thought_signatures.get(call_id)
-                    if sig:
+                    sig = tc.get("thought_signature") or self._thought_signatures.get(call_id)
+                    if isinstance(sig, str) and sig:
                         fc_part["thoughtSignature"] = sig
                     parts.append(fc_part)
                 if parts:
@@ -327,17 +326,17 @@ class VertexADCClient:
                 continue
 
             if role == "tool":
-                # Batch contiguous tool responses into one Vertex user turn
                 resp_parts: list[dict[str, Any]] = []
                 while idx < len(messages) and messages[idx].get("role") == "tool":
                     tmsg = messages[idx]
                     tname = _to_vertex_tool_name(str(tmsg.get("name") or "tool"))
                     raw_content = str(tmsg.get("content") or "")
+                    unwrapped = unwrap_untrusted_tool_output(raw_content)
                     try:
-                        parsed = json.loads(raw_content)
+                        parsed = json.loads(unwrapped)
                         resp_obj = parsed if isinstance(parsed, dict) else {"result": parsed}
                     except json.JSONDecodeError:
-                        resp_obj = {"result": raw_content}
+                        resp_obj = {"result": unwrapped}
                     resp_parts.append(
                         {"functionResponse": {"name": tname, "response": resp_obj}}
                     )
@@ -369,7 +368,7 @@ class VertexADCClient:
                     {
                         "name": vname,
                         "description": str(tool_fn.get("description") or canon_name),
-                        "parameters": _sanitize_vertex_schema(tool_fn.get("parameters") or {}),
+                        "parameters": sanitize_gemini_schema(tool_fn.get("parameters") or {}),
                     }
                 )
             if declarations:
@@ -396,6 +395,7 @@ class VertexADCClient:
         body, vertex_to_canon = self._build_request_body(messages, tools)
 
         last_exc: Exception | None = None
+        data: dict[str, Any] = {}
         for attempt in range(max_retries + 1):
             token = await self.get_access_token(force_refresh=(attempt > 0))
             try:
@@ -408,10 +408,14 @@ class VertexADCClient:
                             "Content-Type": "application/json",
                         },
                     )
-                if resp.status_code == 401 and attempt < max_retries:
-                    await self.get_access_token(force_refresh=True)
-                    continue
-                if resp.status_code in {408, 425, 429, 500, 502, 503, 504} and attempt < max_retries:
+                if resp.status_code in NON_RETRYABLE_STATUS_CODES:
+                    raise NonRetryableLLMError(
+                        f"Vertex AI '{bare_model}' HTTP {resp.status_code} (non-retryable): "
+                        f"{resp.text[:300]}",
+                        status_code=resp.status_code,
+                        provider="vertex_adc",
+                    )
+                if resp.status_code in RETRYABLE_STATUS_CODES and attempt < max_retries:
                     delay = min(4.0, 0.5 * (2**attempt))
                     logger.warning(
                         f"Vertex AI '{bare_model}' HTTP {resp.status_code}; retrying in {delay:.1f}s"
@@ -421,17 +425,35 @@ class VertexADCClient:
                 resp.raise_for_status()
                 data = resp.json()
                 break
-            except Exception as exc:
+            except NonRetryableLLMError:
+                raise
+            except (httpx.TimeoutException, httpx.ConnectError, httpx.TransportError) as exc:
                 last_exc = exc
                 if attempt < max_retries:
                     delay = min(4.0, 0.5 * (2**attempt))
                     logger.warning(
-                        f"Vertex AI '{bare_model}' call failed ({exc}); retrying in {delay:.1f}s"
+                        f"Vertex AI '{bare_model}' transient error ({exc}); retrying in {delay:.1f}s"
                     )
                     await asyncio.sleep(delay)
                     continue
-                assert last_exc is not None
-                raise last_exc
+                raise
+            except httpx.HTTPStatusError as exc:
+                code = exc.response.status_code if exc.response is not None else None
+                if code in NON_RETRYABLE_STATUS_CODES:
+                    raise NonRetryableLLMError(
+                        f"Vertex AI '{bare_model}' HTTP {code}: {exc}",
+                        status_code=code,
+                        provider="vertex_adc",
+                    ) from exc
+                last_exc = exc
+                if code in RETRYABLE_STATUS_CODES and attempt < max_retries:
+                    delay = min(4.0, 0.5 * (2**attempt))
+                    await asyncio.sleep(delay)
+                    continue
+                raise
+        else:
+            assert last_exc is not None
+            raise last_exc
 
         cand = (data.get("candidates") or [{}])[0]
         parts = (cand.get("content") or {}).get("parts") or []
@@ -447,12 +469,16 @@ class VertexADCClient:
                 canon_name = vertex_to_canon.get(vname, vname.replace("__", "."))
                 args = fc.get("args") if isinstance(fc.get("args"), dict) else {}
                 call_id = str(fc.get("id") or f"call_{uuid.uuid4().hex[:10]}")
+                call_entry: dict[str, Any] = {
+                    "id": call_id,
+                    "name": canon_name,
+                    "arguments": args,
+                }
                 sig = part.get("thoughtSignature")
                 if isinstance(sig, str) and sig:
-                    if len(self._thought_signatures) > 512:
-                        self._thought_signatures.clear()
-                    self._thought_signatures[call_id] = sig
-                parsed_calls.append({"id": call_id, "name": canon_name, "arguments": args})
+                    self._remember_signature(call_id, sig)
+                    call_entry["thought_signature"] = sig
+                parsed_calls.append(call_entry)
             elif part.get("text") and not part.get("thought"):
                 text_parts.append(str(part["text"]))
 

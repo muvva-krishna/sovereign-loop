@@ -92,6 +92,7 @@ class PurchaseRequisition(Base):
     unit_price: Mapped[float] = mapped_column(Numeric(12, 2), nullable=False)
     total_value: Mapped[float] = mapped_column(Numeric(14, 2), nullable=False)
     requested_by: Mapped[str] = mapped_column(String(128), nullable=False)
+    approved_by: Mapped[str | None] = mapped_column(String(128), nullable=True)
     status: Mapped[str] = mapped_column(String(32), nullable=False, default="pending_approval")
     approval_token: Mapped[str | None] = mapped_column(String(128), nullable=True)
     idempotency_key: Mapped[str | None] = mapped_column(String(128), nullable=True)
@@ -135,3 +136,37 @@ class AuditLog(Base):
     timestamp_iso: Mapped[str] = mapped_column(String(64), nullable=False)
     prev_hash: Mapped[str] = mapped_column(String(64), nullable=False)
     entry_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+
+
+class IdempotencyRecord(Base):
+    """Tenant-scoped HTTP Idempotency-Key response cache for safe request retries."""
+
+    __tablename__ = "idempotency_records"
+    __table_args__ = (
+        Index("ix_idempotency_tenant_key", "tenant_id", "idempotency_key", unique=True),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    tenant_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    idempotency_key: Mapped[str] = mapped_column(String(128), nullable=False)
+    request_hash: Mapped[str] = mapped_column(String(128), nullable=False)
+    response_json: Mapped[str] = mapped_column(Text, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_utc_now
+    )
+
+
+class GatewayTrace(Base):
+    """Durable, tenant-scoped gateway execution trace record."""
+
+    __tablename__ = "gateway_traces"
+
+    trace_id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    tenant_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    user_id: Mapped[str] = mapped_column(String(128), nullable=False, default="unknown")
+    role: Mapped[str] = mapped_column(String(64), nullable=False, default="unknown")
+    model_used: Mapped[str] = mapped_column(String(128), nullable=False, default="unknown")
+    payload_json: Mapped[str] = mapped_column(Text, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_utc_now
+    )

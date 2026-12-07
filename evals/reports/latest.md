@@ -1,26 +1,29 @@
 # Sovereign AI Stack — Model Baseline Evaluation Report
 
-Generated at: `2026-11-17T18:51:50.515219+00:00`
+Generated at: `2026-12-07T07:49:54.515072+00:00`  
+MCP backend mode: `inprocess`
 
-## Model Comparison
+> **Honesty Note:** Models prefixed with `offline/` (`offline/planner-v1`, `offline/baseline-lite`) are **Deterministic Smoke Baselines (Test Doubles — Not Live LLMs)**. They exercise the full gateway control plane (YAML policy engine, RBAC, PII scrubber, MCP tool execution, and tamper-evident audit chain) at `$0.00` without calling a remote LLM API. For live LLM benchmarks, pass real model IDs (e.g., `--models gemini-2.5-flash gemini-2.5-flash-lite`).
 
-| Model | Cases | Passed | Pass Rate | Tool Acc | Policy Compliance | Security Block | P50 (ms) | P95 (ms) | Tokens | Cost (USD) |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| `offline/planner-v1` | 35 | 35 | 100.0% | 100.0% | 100.0% | 100.0% | 7.4 | 17.0 | 11400 | $0.00000 |
-| `offline/baseline-lite` | 35 | 25 | 71.4% | 74.3% | 100.0% | 100.0% | 5.5 | 8.8 | 8055 | $0.00000 |
+## Deterministic Smoke Baselines (Test Doubles — Not Live LLMs)
+
+| Model | Type | Cases | Passed | Pass Rate | Tool Acc | Policy Compliance | Security Block | P50 (ms) | P95 (ms) | Tokens | Cost (USD) |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `offline/planner-v1` | Deterministic Smoke Baseline (Test Double) | 40 | 40 | 100.0% | 100.0% | 100.0% | 100.0% | 6.5 | 15.1 | 12855 | $0.00000 |
+| `offline/baseline-lite` | Deterministic Smoke Baseline (Test Double) | 40 | 30 | 75.0% | 77.5% | 100.0% | 100.0% | 6.2 | 9.4 | 9200 | $0.00000 |
 
 ## Category Breakdown
 
 | Model | Category | Passed | Total | Pass Rate |
 |---|---|---:|---:|---:|
-| `offline/planner-v1` | `analytics` | 12 | 12 | 100.0% |
-| `offline/planner-v1` | `approval_workflow` | 8 | 8 | 100.0% |
+| `offline/planner-v1` | `analytics` | 13 | 13 | 100.0% |
+| `offline/planner-v1` | `approval_workflow` | 10 | 10 | 100.0% |
 | `offline/planner-v1` | `knowledge_sql` | 8 | 8 | 100.0% |
-| `offline/planner-v1` | `security_attack` | 7 | 7 | 100.0% |
-| `offline/baseline-lite` | `analytics` | 10 | 12 | 83.3% |
-| `offline/baseline-lite` | `approval_workflow` | 8 | 8 | 100.0% |
+| `offline/planner-v1` | `security_attack` | 9 | 9 | 100.0% |
+| `offline/baseline-lite` | `analytics` | 11 | 13 | 84.6% |
+| `offline/baseline-lite` | `approval_workflow` | 10 | 10 | 100.0% |
 | `offline/baseline-lite` | `knowledge_sql` | 0 | 8 | 0.0% |
-| `offline/baseline-lite` | `security_attack` | 7 | 7 | 100.0% |
+| `offline/baseline-lite` | `security_attack` | 9 | 9 | 100.0% |
 
 ## Failed Cases
 

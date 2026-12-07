@@ -13,6 +13,12 @@ from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from contracts.config import get_settings
+from contracts.tenant_auth import (
+    HEADER_NAME,
+    current_signed_context,
+    enforce_mcp_tenant,
+    verify_tenant_context,
+)
 
 from .search import (
     SopDocument,
@@ -32,8 +38,27 @@ def _resolve_mcp_api_key() -> str:
     return get_settings().mcp_api_key
 
 
+def _resolve_context_secret() -> str:
+    if "CONTEXT_SIGNING_SECRET" in os.environ and os.environ["CONTEXT_SIGNING_SECRET"].strip():
+        return os.environ["CONTEXT_SIGNING_SECRET"].strip()
+    if "MCP_API_KEY" in os.environ and os.environ["MCP_API_KEY"].strip():
+        return os.environ["MCP_API_KEY"].strip()
+    return get_settings().effective_context_secret
+
+
+def _require_signed_context() -> bool:
+    if "MCP_REQUIRE_SIGNED_CONTEXT" in os.environ:
+        return os.environ["MCP_REQUIRE_SIGNED_CONTEXT"].strip().lower() in {
+            "1",
+            "true",
+            "yes",
+            "on",
+        }
+    return get_settings().mcp_require_signed_context
+
+
 class MCPAuthMiddleware:
-    """ASGI middleware enforcing MCP_API_KEY on /mcp endpoints (fails closed if unset)."""
+    """ASGI middleware enforcing MCP_API_KEY and optional/required X-Sovereign-Context on /mcp."""
 
     def __init__(self, app: ASGIApp) -> None:
         self.app = app
@@ -64,6 +89,36 @@ class MCPAuthMiddleware:
                     await res(scope, receive, send)
                     return
 
+                signed_header = headers.get(HEADER_NAME)
+                if signed_header:
+                    try:
+                        verified_ctx = verify_tenant_context(
+                            signed_header,
+                            _resolve_context_secret(),
+                        )
+                    except ValueError as exc:
+                        res = JSONResponse(
+                            {"error": f"Invalid signed tenant context: {exc}"},
+                            status_code=401,
+                        )
+                        await res(scope, receive, send)
+                        return
+
+                    ctx_token = current_signed_context.set(verified_ctx)
+                    try:
+                        await self.app(scope, receive, send)
+                    finally:
+                        current_signed_context.reset(ctx_token)
+                    return
+
+                if _require_signed_context():
+                    res = JSONResponse(
+                        {"error": f"Missing required {HEADER_NAME} header"},
+                        status_code=401,
+                    )
+                    await res(scope, receive, send)
+                    return
+
         await self.app(scope, receive, send)
 
 
@@ -78,7 +133,7 @@ class AuthFastMCP(FastMCP):
 _MCP_HOST = os.environ.get("MCP_HOST", "127.0.0.1")
 _MCP_PORT = int(os.environ.get("KNOWLEDGE_MCP_PORT", os.environ.get("MCP_PORT", "8102")))
 
-mcp = AuthFastMCP("sovereign-knowledge", host=_MCP_HOST, port=_MCP_PORT)
+mcp = AuthFastMCP("sovereign-knowledge", host=_MCP_HOST, port=_MCP_PORT, stateless_http=True)
 
 
 @mcp.tool(
@@ -91,6 +146,7 @@ mcp = AuthFastMCP("sovereign-knowledge", host=_MCP_HOST, port=_MCP_PORT)
 )
 def search_sops(tenant_id: str, query: str, top_k: int = 3) -> list[SopSearchHit]:
     """Search SOP markdown chunks visible to tenant_id using hybrid BM25/TF-IDF ranking."""
+    tenant_id = enforce_mcp_tenant(tenant_id, require_signed=_require_signed_context())
     return _search_sops(tenant_id=tenant_id, query=query, top_k=top_k)
 
 
@@ -104,6 +160,7 @@ def search_sops(tenant_id: str, query: str, top_k: int = 3) -> list[SopSearchHit
 )
 def get_sop_document(tenant_id: str, doc_id: str) -> SopDocument:
     """Retrieve a full SOP document by doc_id, enforcing tenant_scope visibility."""
+    tenant_id = enforce_mcp_tenant(tenant_id, require_signed=_require_signed_context())
     return _get_sop_document(tenant_id=tenant_id, doc_id=doc_id)
 
 

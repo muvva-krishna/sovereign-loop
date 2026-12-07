@@ -74,6 +74,8 @@ class ChatResponse(BaseModel):
     tokens_used: int = 0
     cost_usd: float = 0.0
     pii_redacted_count: int = 0
+    injection_warnings: list[str] = Field(default_factory=list)
+    idempotent_replay: bool = False
 
 
 class AuditVerifyResult(BaseModel):

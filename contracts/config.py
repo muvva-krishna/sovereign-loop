@@ -22,18 +22,29 @@ class Settings(BaseSettings):
 
     mcp_api_key: str = "dev-mcp-internal-key"
     admin_api_key: str = "dev-admin-secret-key"
+    audit_hmac_secret: str = ""
+    context_signing_secret: str = ""
+
+    mcp_backend_mode: str = "remote"
+    mcp_call_timeout_seconds: float = 15.0
+    mcp_require_signed_context: bool = False
 
     erp_mcp_url: str = "http://127.0.0.1:8101/mcp"
     erp_admin_url: str = "http://127.0.0.1:8101"
     knowledge_mcp_url: str = "http://127.0.0.1:8102/mcp"
 
     gateway_host: str = "127.0.0.1"
-    gateway_port: int = 8000
+    gateway_port: int = 5075
+    cors_origins: str = "http://127.0.0.1:5075,http://localhost:5075"
+    request_timeout_seconds: float = 90.0
+    request_max_tokens: int = 100000
+    request_max_cost_usd: float = 0.50
 
-    llm_mode: str = "offline"  # "offline" | "vertex_adc" | "litellm"
-    primary_model: str = "gemini-3.8-flash"
-    fallback_model: str = "gemini-3.5-flash-lite"
-    vertex_project_id: str = "gen-lang-client-0430700811"
+    llm_mode: str = "offline"  # "offline" | "gemini_api" | "vertex_adc" | "litellm"
+    primary_model: str = "gemini-2.5-flash"
+    fallback_model: str = "gemini-2.5-flash-lite"
+    gemini_api_key: str = ""
+    vertex_project_id: str = ""
     vertex_location: str = "global"
     google_application_credentials: str = ""
     ollama_api_base: str = "http://127.0.0.1:11434"
@@ -50,6 +61,11 @@ class Settings(BaseSettings):
     mcp_servers_config_path: str = str(PROJECT_ROOT / "configs" / "mcp_servers.json")
     sops_dir: str = str(PROJECT_ROOT / "dataset" / "sops")
     traces_dir: str = str(PROJECT_ROOT / "data" / "traces")
+
+    @property
+    def effective_context_secret(self) -> str:
+        """Return explicit context signing secret or fall back to mcp_api_key."""
+        return self.context_signing_secret or self.mcp_api_key
 
 
 @lru_cache(maxsize=1)

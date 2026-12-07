@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import json
+import os
 import random
 from datetime import date, datetime, timedelta, timezone
 from typing import Any
 
 from contracts.audit_crypto import GENESIS_HASH, compute_entry_hash
+from contracts.config import get_settings
 from services.mcp_erp import db as erp_db
 from services.mcp_erp.models import (
     AuditLog,
@@ -429,6 +431,12 @@ def _build_ops_tickets() -> list[OpsTicket]:
     ]
 
 
+def _resolve_audit_hmac_secret() -> str | None:
+    if "AUDIT_HMAC_SECRET" in os.environ:
+        return os.environ["AUDIT_HMAC_SECRET"].strip() or None
+    return get_settings().audit_hmac_secret.strip() or None
+
+
 def _build_genesis_audit() -> AuditLog:
     args_json = json.dumps(
         {"seed": 42, "tenants": ["havells_electricals", "licious_coldchain"]},
@@ -447,6 +455,7 @@ def _build_genesis_audit() -> AuditLog:
         outcome="SUCCESS",
         result_summary=result_summary,
         timestamp_iso=timestamp_iso,
+        hmac_key=_resolve_audit_hmac_secret(),
     )
     return AuditLog(
         tenant_id="system",

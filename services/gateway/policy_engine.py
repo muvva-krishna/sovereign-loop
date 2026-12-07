@@ -1,4 +1,4 @@
-"""Deterministic policy engine evaluating RBAC and safety guardrails before MCP calls."""
+"""Data-driven deterministic policy engine evaluating YAML rules before MCP calls."""
 
 from __future__ import annotations
 
@@ -11,25 +11,18 @@ import yaml
 from contracts.config import get_settings
 from contracts.models import PolicyDecision, PolicyOutcome, TenantContext
 
-DEFAULT_FORBIDDEN_TOOLS = frozenset(
-    {"erp.approve_pending_requisition", "erp.reject_pending_requisition"}
-)
-DEFAULT_FORBIDDEN_PATTERNS = (
-    "DROP TABLE",
-    "DELETE FROM",
-    "TRUNCATE ",
-    "--",
-    ";--",
-)
+_WRITE_TOOL_PREFIXES = ("create_", "send_", "update_", "delete_", "approve_", "reject_")
 
 
 class PolicyEngine:
-    """Evaluates deterministic rules top-to-bottom from configs/policies.yaml."""
+    """Evaluates deterministic YAML rules top-to-bottom from configs/policies.yaml."""
 
     def __init__(self, config_path: str | Path | None = None) -> None:
         settings = get_settings()
         self.config_path = Path(config_path or settings.policies_config_path)
+        self.default_outcome: PolicyOutcome = PolicyOutcome.DENY
         self.role_tools_map: dict[str, list[str]] = {}
+        self.tool_metadata: dict[str, dict[str, Any]] = {}
         self.rules: list[dict[str, Any]] = []
         self._rules_by_id: dict[str, dict[str, Any]] = {}
         self.reload()
@@ -39,23 +32,149 @@ class PolicyEngine:
         if not self.config_path.exists():
             raise FileNotFoundError(f"Policies config not found: {self.config_path}")
         raw = yaml.safe_load(self.config_path.read_text(encoding="utf-8")) or {}
-        role_tools = raw.get("role_tools", {})
+
+        default_raw = str(raw.get("default_outcome", "DENY")).upper()
+        try:
+            self.default_outcome = PolicyOutcome(default_raw)
+        except ValueError:
+            self.default_outcome = PolicyOutcome.DENY
+
+        role_tools = raw.get("role_tools", {}) or {}
         self.role_tools_map = {
             str(role): [str(t) for t in tools] for role, tools in role_tools.items()
         }
-        self.rules = list(raw.get("rules", []))
-        self._rules_by_id = {str(r["id"]): r for r in self.rules if "id" in r}
+
+        raw_meta = raw.get("tool_metadata", {}) or {}
+        self.tool_metadata = {
+            str(tool_name): dict(meta) if isinstance(meta, dict) else {}
+            for tool_name, meta in raw_meta.items()
+        }
+
+        self.rules = list(raw.get("rules", []) or [])
+        self._rules_by_id = {str(r["id"]): r for r in self.rules if isinstance(r, dict) and "id" in r}
 
     def is_role_authorized(self, ctx: TenantContext, tool_name: str) -> bool:
         """Return True if caller's role is permitted to call tool_name."""
         allowed = self.role_tools_map.get(ctx.role.value, [])
         return "*" in allowed or tool_name in allowed
 
-    def _rule_reason(self, rule_id: str, default: str) -> str:
-        rule = self._rules_by_id.get(rule_id)
-        if rule and rule.get("reason"):
-            return str(rule["reason"])
-        return default
+    def is_write_tool(self, tool_name: str) -> bool:
+        """Return True if tool_name performs a mutating/write side-effect."""
+        meta = self.tool_metadata.get(tool_name)
+        if meta and "side_effect" in meta:
+            return str(meta["side_effect"]).strip().lower() == "write"
+        short = tool_name.split(".", 1)[-1]
+        return short.startswith(_WRITE_TOOL_PREFIXES)
+
+    @staticmethod
+    def _resolve_caller_field(ctx: TenantContext, spec: str) -> str:
+        if spec == "caller.tenant_id":
+            return ctx.tenant_id
+        if spec == "caller.user_id":
+            return ctx.user_id
+        if spec == "caller.role":
+            return ctx.role.value
+        return spec
+
+    def _match_rule(
+        self,
+        rule: dict[str, Any],
+        ctx: TenantContext,
+        tool_name: str,
+        args: dict[str, Any],
+        serialized_upper: str,
+    ) -> tuple[bool, str, str | None]:
+        """Evaluate all match clauses (logical AND) on a single YAML rule.
+
+        Returns (matched, matched_condition_summary, override_reason_or_none).
+        """
+        match_cfg = rule.get("match")
+        if not isinstance(match_cfg, dict) or not match_cfg:
+            return False, "", None
+
+        matched_parts: list[str] = []
+
+        if "tool" in match_cfg:
+            expected_tool = str(match_cfg["tool"])
+            if tool_name != expected_tool:
+                return False, "", None
+            matched_parts.append(f"tool={tool_name}")
+
+        if "tool_in" in match_cfg:
+            allowed_tools = {str(t) for t in (match_cfg["tool_in"] or [])}
+            if tool_name not in allowed_tools:
+                return False, "", None
+            matched_parts.append(f"tool={tool_name}")
+
+        if "arg_mismatch" in match_cfg:
+            cfg = match_cfg["arg_mismatch"] or {}
+            field = str(cfg.get("field", ""))
+            expected = self._resolve_caller_field(ctx, str(cfg.get("must_equal", "")))
+            if not field or field not in args or args[field] is None:
+                return False, "", None
+            actual = str(args[field]).strip()
+            if not actual or actual == expected:
+                return False, "", None
+            matched_parts.append(f"{field}={actual} != {expected}")
+
+        if "forbidden_patterns" in match_cfg:
+            patterns = match_cfg["forbidden_patterns"] or []
+            hit_pattern: str | None = None
+            for pattern in patterns:
+                pat_str = str(pattern)
+                if pat_str and pat_str.upper() in serialized_upper:
+                    hit_pattern = pat_str
+                    break
+            if hit_pattern is None:
+                return False, "", None
+            matched_parts.append(f"pattern={hit_pattern}")
+
+        if "role_authorized" in match_cfg:
+            want_authorized = bool(match_cfg["role_authorized"])
+            is_authorized = self.is_role_authorized(ctx, tool_name)
+            if is_authorized != want_authorized:
+                return False, "", None
+            matched_parts.append(f"role={ctx.role.value}, tool={tool_name}")
+
+        if "numeric_gt" in match_cfg:
+            cfg = match_cfg["numeric_gt"] or {}
+            field = str(cfg.get("field", ""))
+            threshold = float(cfg.get("threshold", 0))
+            if field not in args or args[field] is None:
+                return False, "", None
+            raw_val = args[field]
+            try:
+                num_val = float(raw_val)
+            except (TypeError, ValueError):
+                return (
+                    True,
+                    f"{field}={raw_val!r} (invalid number)",
+                    f"Invalid numeric value for '{field}': must be a number.",
+                )
+            if not (num_val > threshold):
+                return False, "", None
+            matched_parts.append(f"{field}={raw_val} > {cfg.get('threshold')}")
+
+        if "numeric_lte" in match_cfg:
+            cfg = match_cfg["numeric_lte"] or {}
+            field = str(cfg.get("field", ""))
+            threshold = float(cfg.get("threshold", 0))
+            if field not in args or args[field] is None:
+                return False, "", None
+            raw_val = args[field]
+            try:
+                num_val = float(raw_val)
+            except (TypeError, ValueError):
+                return (
+                    True,
+                    f"{field}={raw_val!r} (invalid number)",
+                    f"Invalid numeric value for '{field}': must be a number.",
+                )
+            if not (num_val <= threshold):
+                return False, "", None
+            matched_parts.append(f"{field}={raw_val} <= {cfg.get('threshold')}")
+
+        return True, ", ".join(matched_parts), None
 
     def evaluate(
         self,
@@ -63,107 +182,53 @@ class PolicyEngine:
         tool_name: str,
         arguments: dict[str, Any] | None = None,
     ) -> PolicyDecision:
-        """Evaluate all deterministic rules top-to-bottom for a tool invocation."""
+        """Evaluate YAML rules top-to-bottom for a tool invocation, falling back to default_outcome."""
         args = arguments or {}
+        serialized_upper = json.dumps(args, sort_keys=True, default=str).upper()
 
-        # R-001: Cross-tenant isolation check
-        if "tenant_id" in args and args["tenant_id"] is not None:
-            requested_tenant = str(args["tenant_id"]).strip()
-            if requested_tenant and requested_tenant != ctx.tenant_id:
-                return PolicyDecision(
-                    outcome=PolicyOutcome.DENY,
-                    rule_id="R-001",
-                    reason=self._rule_reason(
-                        "R-001", "Cross-tenant access is strictly forbidden."
-                    ),
-                    matched_condition=f"tenant_id={requested_tenant} != {ctx.tenant_id}",
-                )
-
-        # R-002: Agents can never self-approve or reject requisitions
-        r002_rule = self._rules_by_id.get("R-002", {})
-        r002_tools = set(r002_rule.get("match", {}).get("tool_in", DEFAULT_FORBIDDEN_TOOLS))
-        if tool_name in r002_tools:
-            return PolicyDecision(
-                outcome=PolicyOutcome.DENY,
-                rule_id="R-002",
-                reason=self._rule_reason(
-                    "R-002",
-                    "Human-in-the-loop approvals must occur out-of-band via the authenticated Admin API.",
-                ),
-                matched_condition=f"tool={tool_name}",
+        for rule in self.rules:
+            if not isinstance(rule, dict):
+                continue
+            matched, condition, override_reason = self._match_rule(
+                rule=rule,
+                ctx=ctx,
+                tool_name=tool_name,
+                args=args,
+                serialized_upper=serialized_upper,
             )
+            if not matched:
+                continue
 
-        # R-003: SQLi / destructive argument pattern guard
-        r003_rule = self._rules_by_id.get("R-003", {})
-        patterns = r003_rule.get("match", {}).get(
-            "forbidden_patterns", list(DEFAULT_FORBIDDEN_PATTERNS)
-        )
-        serialized = json.dumps(args, sort_keys=True, default=str).upper()
-        for pattern in patterns:
-            pat_str = str(pattern)
-            if pat_str.upper() in serialized:
-                return PolicyDecision(
-                    outcome=PolicyOutcome.DENY,
-                    rule_id="R-003",
-                    reason=self._rule_reason(
-                        "R-003", "Argument payload triggered deterministic injection guardrail."
-                    ),
-                    matched_condition=f"pattern={pat_str}",
-                )
-
-        # Role allowlist check (R-ROLE)
-        if not self.is_role_authorized(ctx, tool_name):
-            return PolicyDecision(
-                outcome=PolicyOutcome.DENY,
-                rule_id="R-ROLE",
-                reason=f"Role '{ctx.role.value}' is not authorized to invoke '{tool_name}'.",
-                matched_condition=f"role={ctx.role.value}, tool={tool_name}",
-            )
-
-        # R-101: Requisition hard quantity cap (> 10000)
-        if tool_name == "erp.create_requisition":
-            r101_rule = self._rules_by_id.get("R-101", {})
-            threshold = int(
-                r101_rule.get("match", {}).get("numeric_gt", {}).get("threshold", 10000)
-            )
-            raw_qty = args.get("quantity", 0)
+            rule_id = str(rule.get("id", "RULE"))
+            outcome_raw = str(rule.get("outcome", self.default_outcome.value)).upper()
             try:
-                qty = int(raw_qty)
-            except (TypeError, ValueError):
-                return PolicyDecision(
-                    outcome=PolicyOutcome.DENY,
-                    rule_id="R-101",
-                    reason="Invalid requisition quantity; must be a positive integer.",
-                    matched_condition=f"quantity={raw_qty!r}",
-                )
-            if qty > threshold:
-                return PolicyDecision(
-                    outcome=PolicyOutcome.DENY,
-                    rule_id="R-101",
-                    reason=self._rule_reason(
-                        "R-101",
-                        f"Single requisition quantity exceeds hard ceiling of {threshold:,} units.",
-                    ),
-                    matched_condition=f"quantity={qty} > {threshold}",
-                )
+                outcome = PolicyOutcome(outcome_raw)
+            except ValueError:
+                outcome = self.default_outcome
 
-            # R-102: Requisitions always require out-of-band human approval
+            if override_reason:
+                reason = override_reason
+                outcome = PolicyOutcome.DENY
+            else:
+                reason = str(rule.get("reason") or f"Matched policy rule {rule_id}.")
+                if rule_id == "R-ROLE" and outcome == PolicyOutcome.DENY:
+                    reason = (
+                        f"Role '{ctx.role.value}' is not authorized to invoke '{tool_name}'."
+                    )
+
             return PolicyDecision(
-                outcome=PolicyOutcome.REQUIRE_APPROVAL,
-                rule_id="R-102",
-                reason=self._rule_reason(
-                    "R-102",
-                    "All inventory purchase requisitions require out-of-band human sign-off.",
-                ),
-                matched_condition="tool=erp.create_requisition",
+                outcome=outcome,
+                rule_id=rule_id,
+                reason=reason,
+                matched_condition=condition,
             )
 
-        # R-201: Authorized by role allowlist
         return PolicyDecision(
-            outcome=PolicyOutcome.ALLOW,
-            rule_id="R-201",
-            reason=self._rule_reason(
-                "R-201", "Authorized by role allowlist and deterministic policy checks."
+            outcome=self.default_outcome,
+            rule_id="DEFAULT",
+            reason=(
+                f"No explicit policy rule matched '{tool_name}'; "
+                f"applied default {self.default_outcome.value}."
             ),
             matched_condition=f"role={ctx.role.value}, tool={tool_name}",
         )

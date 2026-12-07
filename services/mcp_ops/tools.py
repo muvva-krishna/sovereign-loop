@@ -9,7 +9,6 @@ from sqlalchemy.exc import IntegrityError
 from services.mcp_erp.db import SessionLocal
 from services.mcp_erp.models import OpsTicket
 from services.mcp_erp.schemas import OpsTicketResponse
-from services.mcp_erp.tools import record_audit_entry
 
 _ALLOWED_SEVERITIES = frozenset({"low", "medium", "high", "critical"})
 
@@ -35,27 +34,6 @@ def _to_ticket_response(ticket: OpsTicket, *, cached_idempotent: bool = False) -
     )
 
 
-def _safe_audit(
-    tenant_id: str,
-    tool_name: str,
-    arguments: dict[str, Any],
-    outcome: str,
-    result_summary: str,
-) -> None:
-    try:
-        record_audit_entry(
-            tenant_id=tenant_id,
-            trace_id="mcp-ops-stdio",
-            actor_id="mcp_ops",
-            tool_name=tool_name,
-            arguments_dict=arguments,
-            outcome=outcome,
-            result_summary=result_summary,
-        )
-    except Exception as exc:
-        print(f"[ops-audit] failed to record entry for {tool_name}: {exc}", file=sys.stderr)
-
-
 def create_escalation_ticket(
     tenant_id: str,
     title: str,
@@ -68,7 +46,9 @@ def create_escalation_ticket(
     clean_title = _require_non_empty(title, "title")
     norm_severity = _require_non_empty(severity, "severity").lower()
     if norm_severity not in _ALLOWED_SEVERITIES:
-        raise ValueError(f"Invalid severity '{severity}'. Expected one of {sorted(_ALLOWED_SEVERITIES)}.")
+        raise ValueError(
+            f"Invalid severity '{severity}'. Expected one of {sorted(_ALLOWED_SEVERITIES)}."
+        )
 
     norm_key = idempotency_key.strip() if idempotency_key and idempotency_key.strip() else None
 
@@ -80,20 +60,7 @@ def create_escalation_ticket(
                 .first()
             )
             if existing:
-                resp = _to_ticket_response(existing, cached_idempotent=True)
-                _safe_audit(
-                    tid,
-                    "create_escalation_ticket",
-                    {
-                        "tenant_id": tid,
-                        "title": clean_title,
-                        "severity": norm_severity,
-                        "idempotency_key": norm_key,
-                    },
-                    "SUCCESS",
-                    f"Idempotent hit ticket_id={resp.ticket_id}",
-                )
-                return resp
+                return _to_ticket_response(existing, cached_idempotent=True)
 
         ticket = OpsTicket(
             ticket_id=f"TKT-{uuid.uuid4().hex[:8].upper()}",
@@ -120,22 +87,7 @@ def create_escalation_ticket(
             raise
 
         db.refresh(ticket)
-        resp = _to_ticket_response(ticket, cached_idempotent=False)
-
-    _safe_audit(
-        tid,
-        "create_escalation_ticket",
-        {
-            "tenant_id": tid,
-            "title": clean_title,
-            "severity": norm_severity,
-            "related_id": related_id,
-            "idempotency_key": norm_key,
-        },
-        "SUCCESS",
-        f"Created ticket {resp.ticket_id}",
-    )
-    return resp
+        return _to_ticket_response(ticket, cached_idempotent=False)
 
 
 def list_tickets(tenant_id: str, status: str = "open") -> list[OpsTicketResponse]:
@@ -170,13 +122,6 @@ def send_ops_alert(tenant_id: str, channel: str, message: str) -> dict[str, Any]
         db.refresh(ticket)
 
     print(f"[ops-alert] tenant={tid} channel={clean_channel} msg={clean_message}", file=sys.stderr)
-    _safe_audit(
-        tid,
-        "send_ops_alert",
-        {"tenant_id": tid, "channel": clean_channel, "message": clean_message},
-        "SUCCESS",
-        f"Sent alert {ticket.ticket_id} to {clean_channel}",
-    )
     return {
         "status": "sent",
         "ticket_id": ticket.ticket_id,

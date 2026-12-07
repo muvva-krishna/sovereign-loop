@@ -21,6 +21,20 @@
       "scopes": ["erp:read", "erp:write", "knowledge:read", "ops:write", "approvals:decide"],
       "rpm_limit": 120
     },
+    "havells-manager-key": {
+      "tenant_id": "havells_electricals",
+      "user_id": "u_havells_mgr_01",
+      "role": "manager",
+      "scopes": ["erp:read", "erp:write", "knowledge:read", "ops:write", "approvals:decide"],
+      "rpm_limit": 120
+    },
+    "havells-manager2-key": {
+      "tenant_id": "havells_electricals",
+      "user_id": "mgr_havells_02",
+      "role": "manager",
+      "scopes": ["erp:read", "erp:write", "knowledge:read", "ops:write", "approvals:decide"],
+      "rpm_limit": 120
+    },
     "havells-admin-key": {
       "tenant_id": "havells_electricals",
       "user_id": "u_havells_admin_01",
@@ -41,6 +55,27 @@
       "role": "manager",
       "scopes": ["erp:read", "erp:write", "knowledge:read", "ops:write", "approvals:decide"],
       "rpm_limit": 120
+    },
+    "licious-manager-key": {
+      "tenant_id": "licious_coldchain",
+      "user_id": "u_licious_mgr_01",
+      "role": "manager",
+      "scopes": ["erp:read", "erp:write", "knowledge:read", "ops:write", "approvals:decide"],
+      "rpm_limit": 120
+    },
+    "licious-manager2-key": {
+      "tenant_id": "licious_coldchain",
+      "user_id": "mgr_licious_02",
+      "role": "manager",
+      "scopes": ["erp:read", "erp:write", "knowledge:read", "ops:write", "approvals:decide"],
+      "rpm_limit": 120
+    },
+    "licious-admin-key": {
+      "tenant_id": "licious_coldchain",
+      "user_id": "adm_licious_01",
+      "role": "admin",
+      "scopes": ["*"],
+      "rpm_limit": 240
     }
   }
 }

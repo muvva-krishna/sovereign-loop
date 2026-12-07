@@ -5,7 +5,7 @@ from collections.abc import Generator
 from pathlib import Path
 from typing import Any
 
-from sqlalchemy import Engine, create_engine, event
+from sqlalchemy import Engine, create_engine, event, inspect, text
 from sqlalchemy.engine import make_url
 from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
 
@@ -88,7 +88,18 @@ def init_db(bind_engine: Engine | None = None) -> None:
     """Create all ERP and Ops tables if they do not already exist."""
     import services.mcp_erp.models  # noqa: F401
 
-    Base.metadata.create_all(bind=bind_engine or engine)
+    target_engine = bind_engine or engine
+    Base.metadata.create_all(bind=target_engine)
+
+    # Backfill new columns cleanly on existing databases created before schema upgrades.
+    inspector = inspect(target_engine)
+    if inspector.has_table("purchase_requisitions"):
+        col_names = {col["name"] for col in inspector.get_columns("purchase_requisitions")}
+        if "approved_by" not in col_names:
+            with target_engine.begin() as conn:
+                conn.execute(
+                    text("ALTER TABLE purchase_requisitions ADD COLUMN approved_by VARCHAR(128)")
+                )
 
 
 def get_db() -> Generator[Session, None, None]:

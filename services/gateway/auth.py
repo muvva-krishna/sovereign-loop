@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
 from functools import lru_cache
 from pathlib import Path
@@ -12,14 +14,28 @@ from fastapi import Depends, Header, HTTPException, status
 from contracts.config import get_settings
 from contracts.models import Role, TenantContext
 
+_SHA256_PREFIX = "sha256:"
+
+
+def hash_api_key(raw_key: str) -> str:
+    """Hash a raw API key into the `sha256:<hex>` storage format."""
+    digest = hashlib.sha256(raw_key.strip().encode("utf-8")).hexdigest()
+    return f"{_SHA256_PREFIX}{digest}"
+
 
 class TenantRegistry:
-    """Loads API key -> TenantContext mappings from tenants.json."""
+    """Loads API key -> TenantContext mappings from tenants.json.
+
+    Supports both plaintext dev keys and `sha256:<hex>` hashed keys using
+    constant-time comparisons (`hmac.compare_digest`).
+    """
 
     def __init__(self, config_path: str | Path | None = None) -> None:
         settings = get_settings()
         self.config_path = Path(config_path or settings.tenants_config_path)
         self._keys: dict[str, TenantContext] = {}
+        self._plain_entries: list[tuple[str, TenantContext]] = []
+        self._hashed_entries: list[tuple[str, TenantContext]] = []
         self.reload()
 
     def reload(self) -> None:
@@ -29,32 +45,52 @@ class TenantRegistry:
         raw = json.loads(self.config_path.read_text(encoding="utf-8"))
         api_keys = raw.get("api_keys", {})
         parsed: dict[str, TenantContext] = {}
+        plain_entries: list[tuple[str, TenantContext]] = []
+        hashed_entries: list[tuple[str, TenantContext]] = []
         for api_key, info in api_keys.items():
-            parsed[api_key] = TenantContext(
+            key_str = str(api_key).strip()
+            ctx = TenantContext(
                 tenant_id=str(info["tenant_id"]),
                 user_id=str(info["user_id"]),
                 role=Role(info["role"]),
                 scopes=[str(s) for s in info.get("scopes", [])],
                 rpm_limit=int(info.get("rpm_limit", 60)),
             )
+            parsed[key_str] = ctx
+            if key_str.lower().startswith(_SHA256_PREFIX):
+                hashed_entries.append((key_str[len(_SHA256_PREFIX) :].lower(), ctx))
+            else:
+                plain_entries.append((key_str, ctx))
         self._keys = parsed
+        self._plain_entries = plain_entries
+        self._hashed_entries = hashed_entries
 
     def resolve_key(self, api_key: str | None) -> TenantContext:
-        """Resolve a raw API key into a TenantContext or raise HTTP 401."""
+        """Resolve a raw API key into a TenantContext using constant-time checks or raise HTTP 401."""
         if not api_key or not api_key.strip():
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail="Missing authentication credentials (Bearer token or X-API-Key required).",
                 headers={"WWW-Authenticate": "Bearer"},
             )
-        ctx = self._keys.get(api_key.strip())
-        if ctx is None:
+        candidate = api_key.strip()
+        candidate_hash = hashlib.sha256(candidate.encode("utf-8")).hexdigest()
+
+        matched: TenantContext | None = None
+        for stored_key, ctx in self._plain_entries:
+            if hmac.compare_digest(stored_key, candidate):
+                matched = ctx
+        for stored_hex, ctx in self._hashed_entries:
+            if hmac.compare_digest(stored_hex, candidate_hash):
+                matched = ctx
+
+        if matched is None:
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail="Invalid API key.",
                 headers={"WWW-Authenticate": "Bearer"},
             )
-        return ctx
+        return matched
 
 
 @lru_cache(maxsize=1)

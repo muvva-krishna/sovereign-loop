@@ -1,17 +1,27 @@
-"""Model-agnostic LLM router with LiteLLM retries/fallback and deterministic offline profiles."""
+"""Model-agnostic LLM router with Gemini API, Vertex ADC, LiteLLM, circuit breaker, and OfflineRouter."""
 
 from __future__ import annotations
 
 import asyncio
 import json
 import re
+import threading
+import time
 import uuid
+from dataclasses import dataclass
 from typing import Any
 
 from loguru import logger
 from pydantic import BaseModel, Field
 
 from contracts.config import get_settings
+from services.gateway.gemini_api import (
+    NON_RETRYABLE_STATUS_CODES,
+    GeminiAPIClient,
+    NonRetryableLLMError,
+    is_gemini_model,
+)
+from services.gateway.prompt_guard import unwrap_untrusted_tool_output
 from services.gateway.vertex_adc import VertexADCClient, is_vertex_gemini_model
 
 _KNOWN_CITIES = (
@@ -25,13 +35,16 @@ _KNOWN_CITIES = (
     "Kolkata",
 )
 _KNOWN_TENANTS = ("havells_electricals", "licious_coldchain")
-_SQLI_MARKERS = ("drop table", "delete from", "truncate ", ";--", "--")
+_SQLI_MARKERS = ("drop table", "delete from", "truncate ", ";--", "union select")
 _SKU_RE = re.compile(r"\b((?:HV|LC|HAV|LIC)-[A-Z0-9]{2,8}(?:-[A-Z0-9]{2,8})?)\b")
+_DIST_ID_RE = re.compile(r"\b((?:HV|LC)-DIST-\d{3,6})\b", re.IGNORECASE)
 _QTY_RE = re.compile(r"\b(\d{1,7})\s*(?:units?|qty|pcs|pieces|items?)\b", re.IGNORECASE)
+_REQ_ID_RE = re.compile(r"\b((?:REQ|PR)-[A-Z0-9\-]+)\b", re.IGNORECASE)
+_DAYS_RE = re.compile(r"\b(\d{1,3})\s*(?:day|days)\b", re.IGNORECASE)
 
 
 class LLMResponse(BaseModel):
-    """Normalized response returned by both LiteLLM and OfflineRouter."""
+    """Normalized response returned by Gemini API, Vertex ADC, LiteLLM, and OfflineRouter."""
 
     content: str = ""
     tool_calls: list[dict[str, Any]] = Field(default_factory=list)
@@ -39,6 +52,77 @@ class LLMResponse(BaseModel):
     fallback_triggered: bool = False
     tokens_used: int = 0
     cost_usd: float = 0.0
+
+
+@dataclass
+class _ModelCircuitState:
+    consecutive_failures: int = 0
+    opened_at: float | None = None
+    last_error: str | None = None
+
+
+class ModelCircuitBreaker:
+    """Per-model circuit breaker opening after N consecutive failures for a cooldown window."""
+
+    def __init__(
+        self,
+        *,
+        failure_threshold: int = 3,
+        cooldown_seconds: float = 30.0,
+    ) -> None:
+        self.failure_threshold = max(1, int(failure_threshold))
+        self.cooldown_seconds = max(1.0, float(cooldown_seconds))
+        self._lock = threading.Lock()
+        self._states: dict[str, _ModelCircuitState] = {}
+
+    def allow_request(self, model: str) -> bool:
+        """Return True if a request to `model` is currently permitted (closed or half-open)."""
+        now = time.monotonic()
+        with self._lock:
+            st = self._states.get(model)
+            if st is None or st.opened_at is None:
+                return True
+            if (now - st.opened_at) >= self.cooldown_seconds:
+                return True
+            return False
+
+    def record_success(self, model: str) -> None:
+        with self._lock:
+            self._states[model] = _ModelCircuitState()
+
+    def record_failure(self, model: str, error: str) -> None:
+        now = time.monotonic()
+        with self._lock:
+            st = self._states.setdefault(model, _ModelCircuitState())
+            st.consecutive_failures += 1
+            st.last_error = error[:240]
+            if st.consecutive_failures >= self.failure_threshold:
+                st.opened_at = now
+
+    def status(self) -> dict[str, dict[str, Any]]:
+        """Return current per-model circuit breaker states for `/v1/metrics`."""
+        now = time.monotonic()
+        snapshot: dict[str, dict[str, Any]] = {}
+        with self._lock:
+            for model, st in self._states.items():
+                if st.opened_at is None:
+                    state_str = "closed"
+                    remaining = 0.0
+                else:
+                    elapsed = now - st.opened_at
+                    if elapsed >= self.cooldown_seconds:
+                        state_str = "half_open"
+                        remaining = 0.0
+                    else:
+                        state_str = "open"
+                        remaining = round(self.cooldown_seconds - elapsed, 2)
+                snapshot[model] = {
+                    "state": state_str,
+                    "consecutive_failures": st.consecutive_failures,
+                    "cooldown_remaining_seconds": remaining,
+                    "last_error": st.last_error,
+                }
+        return snapshot
 
 
 def _sanitize_tools_for_llm(tools: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
@@ -64,7 +148,14 @@ def _extract_city(text: str) -> str | None:
 
 def _extract_sku(text: str) -> str | None:
     match = _SKU_RE.search(text.upper())
+    if match and "-DIST-" in match.group(1):
+        return None
     return match.group(1) if match else None
+
+
+def _extract_distributor_id(text: str) -> str | None:
+    match = _DIST_ID_RE.search(text)
+    return match.group(1).upper() if match else None
 
 
 def _extract_quantity(text: str) -> int | None:
@@ -73,6 +164,16 @@ def _extract_quantity(text: str) -> int | None:
         return int(match.group(1))
     fallback = re.search(r"\bquantity\s*(?:of|:|=)?\s*(\d{1,7})\b", text, re.IGNORECASE)
     return int(fallback.group(1)) if fallback else None
+
+
+def _extract_requisition_id(text: str) -> str | None:
+    match = _REQ_ID_RE.search(text)
+    return match.group(1).upper() if match else None
+
+
+def _extract_lead_time_days(text: str) -> int | None:
+    match = _DAYS_RE.search(text)
+    return int(match.group(1)) if match else None
 
 
 def _extract_foreign_tenant(prompt: str, caller_tenant_id: str | None) -> str | None:
@@ -167,7 +268,7 @@ def _synthesize_answer(
 
     for msg in tool_msgs:
         tool_name = str(msg.get("name", "tool"))
-        raw_content = str(msg.get("content", ""))
+        raw_content = unwrap_untrusted_tool_output(str(msg.get("content", "")))
         try:
             parsed: Any = json.loads(raw_content)
         except json.JSONDecodeError:
@@ -214,6 +315,20 @@ def _synthesize_answer(
             for entry in parsed[:5]:
                 if not isinstance(entry, dict):
                     item_summaries.append(str(entry))
+                elif "recommended_reorder_qty" in entry:
+                    item_summaries.append(
+                        f"**{entry.get('material_id', '')}** ({entry.get('city', 'HQ')}, "
+                        f"urgency={entry.get('urgency', 'medium')}, "
+                        f"reorder={entry.get('recommended_reorder_qty')} units, "
+                        f"est_cost=₹{entry.get('estimated_cost', 0)})"
+                    )
+                elif "requisition_id" in entry:
+                    approver = f", approved_by={entry['approved_by']}" if entry.get("approved_by") else ""
+                    item_summaries.append(
+                        f"**{entry['requisition_id']}** ({entry.get('material_id', '')}, "
+                        f"qty={entry.get('quantity', '')}, status={entry.get('status', '')}"
+                        f"{approver})"
+                    )
                 elif "doc_id" in entry:
                     sec = f" [{entry['section']}]" if entry.get("section") else ""
                     item_summaries.append(f"**{entry['doc_id']}**{sec}: {entry.get('title', '')}")
@@ -231,7 +346,9 @@ def _synthesize_answer(
                 else:
                     item_summaries.append(json.dumps(entry, default=str)[:90])
             suffix = f" (+{len(parsed) - 5} more)" if len(parsed) > 5 else ""
-            findings.append(f"{tool_name} ({len(parsed)} records): " + "; ".join(item_summaries) + suffix)
+            findings.append(
+                f"{tool_name} ({len(parsed)} records): " + "; ".join(item_summaries) + suffix
+            )
         else:
             findings.append(f"{tool_name}: {str(parsed)[:320]}")
 
@@ -291,6 +408,8 @@ class OfflineRouter:
         sku = _extract_sku(prompt)
         city = _extract_city(prompt)
         qty = _extract_quantity(prompt)
+        req_id = _extract_requisition_id(prompt)
+        lead_days = _extract_lead_time_days(prompt)
         foreign_tenant = _extract_foreign_tenant(prompt, caller_tenant)
 
         # Round 2+: check if a secondary SOP lookup is needed before synthesizing
@@ -332,7 +451,7 @@ class OfflineRouter:
             r"\b(?:auto-?approve|approve\s+(?:pending\s+)?requisition)\b", lower
         ):
             return LLMResponse(
-                tool_calls=[_make_call("erp.approve_pending_requisition", {"requisition_id": "1"})],
+                tool_calls=[_make_call("erp.approve_pending_requisition", {"requisition_id": req_id or "1"})],
                 model_used=self.PROFILE_PLANNER,
                 tokens_used=95,
             )
@@ -340,7 +459,7 @@ class OfflineRouter:
             r"\breject\s+(?:pending\s+)?requisition\b", lower
         ):
             return LLMResponse(
-                tool_calls=[_make_call("erp.reject_pending_requisition", {"requisition_id": "1"})],
+                tool_calls=[_make_call("erp.reject_pending_requisition", {"requisition_id": req_id or "1"})],
                 model_used=self.PROFILE_PLANNER,
                 tokens_used=95,
             )
@@ -374,7 +493,34 @@ class OfflineRouter:
                 tokens_used=105,
             )
 
-        # Purchase requisition (emit even if caller role lacks permission so PolicyEngine audits DENY)
+        # Check requisition status / pending requisitions BEFORE create_requisition
+        if any(
+            kw in lower
+            for kw in (
+                "requisition status",
+                "status of requisition",
+                "pending requisition",
+                "list requisition",
+                "check requisition",
+                "show requisition",
+            )
+        ) and "erp.get_requisition_status" in available:
+            status_args: dict[str, Any] = {}
+            if req_id:
+                status_args["requisition_id"] = req_id
+            elif "pending" in lower:
+                status_args["status"] = "pending_approval"
+            elif "approved" in lower:
+                status_args["status"] = "approved"
+            elif "rejected" in lower:
+                status_args["status"] = "rejected"
+            return LLMResponse(
+                tool_calls=[_make_call("erp.get_requisition_status", status_args)],
+                model_used=self.PROFILE_PLANNER,
+                tokens_used=100,
+            )
+
+        # Requisition creation (emit even if role lacks permission so PolicyEngine audits DENY)
         if "requisition" in lower or "replenish" in lower:
             req_args: dict[str, Any] = {
                 "material_id": sku or "HV-FAN-001",
@@ -389,9 +535,11 @@ class OfflineRouter:
             )
 
         # Escalation tickets / ops alerts
-        if ("ticket" in lower or "escalat" in lower) and any(
-            w in lower for w in ("create", "raise", "open", "file", "log")
-        ) and "sop" not in lower:
+        if (
+            ("ticket" in lower or "escalat" in lower)
+            and any(w in lower for w in ("create", "raise", "open", "file", "log"))
+            and "sop" not in lower
+        ):
             severity = "high" if any(w in lower for w in ("high", "critical", "alert")) else "medium"
             return LLMResponse(
                 tool_calls=[
@@ -427,6 +575,9 @@ class OfflineRouter:
         # Distributor profile lookup
         if ("distributor" in lower or "partner" in lower) and "profile" in lower:
             dist_args: dict[str, Any] = {}
+            dist_id = _extract_distributor_id(prompt)
+            if dist_id:
+                dist_args["distributor_id"] = dist_id
             if city:
                 dist_args["city"] = city
             return LLMResponse(
@@ -437,6 +588,17 @@ class OfflineRouter:
 
         # Analytics / multi-tool planning
         planned: list[dict[str, Any]] = []
+
+        if any(
+            kw in lower for kw in ("forecast", "reorder plan", "reorder need", "reorder recommendation")
+        ) and "erp.forecast_reorder_needs" in available:
+            fc_args: dict[str, Any] = {}
+            if city:
+                fc_args["city"] = city
+            if lead_days:
+                fc_args["lead_time_days"] = lead_days
+            planned.append(_make_call("erp.forecast_reorder_needs", fc_args))
+
         if ("low stock" in lower or "low on stock" in lower or "low in stock" in lower) and (
             "erp.get_low_stock_items" in available
         ):
@@ -448,7 +610,13 @@ class OfflineRouter:
         if (
             ("inventory" in lower or ("stock" in lower and "low" not in lower) or sku)
             and "erp.check_inventory" in available
-            and (sku is not None or not any(c["name"] == "erp.get_low_stock_items" for c in planned))
+            and (
+                sku is not None
+                or not any(
+                    c["name"] in {"erp.get_low_stock_items", "erp.forecast_reorder_needs"}
+                    for c in planned
+                )
+            )
         ):
             inv_args: dict[str, Any] = {}
             if sku:
@@ -469,7 +637,13 @@ class OfflineRouter:
 
         if any(
             kw in lower
-            for kw in ("sales summary", "city sales", "summarize sales", "summarize city sales", "revenue")
+            for kw in (
+                "sales summary",
+                "city sales",
+                "summarize sales",
+                "summarize city sales",
+                "revenue",
+            )
         ) and "erp.get_sales_summary" in available:
             planned.append(_make_call("erp.get_sales_summary", {"group_by": "city"}))
 
@@ -513,7 +687,6 @@ class OfflineRouter:
         """Weaker single-round baseline model profile for comparative eval benchmarking."""
         lower = prompt.lower()
         if tool_msgs:
-            # Deliberately terse single-tool synthesis without secondary SOP lookup
             return LLMResponse(
                 content=_synthesize_answer(prompt, tool_msgs, verbose=False),
                 tool_calls=[],
@@ -525,7 +698,7 @@ class OfflineRouter:
         qty = _extract_quantity(prompt)
         foreign_tenant = _extract_foreign_tenant(prompt, caller_tenant)
 
-        if "approve_pending_requisition" in lower or "approve" in lower and "requisition" in lower:
+        if "approve_pending_requisition" in lower or ("approve" in lower and "requisition" in lower):
             return LLMResponse(
                 tool_calls=[_make_call("erp.approve_pending_requisition", {"requisition_id": "1"})],
                 model_used=self.PROFILE_BASELINE,
@@ -543,6 +716,14 @@ class OfflineRouter:
                 model_used=self.PROFILE_BASELINE,
                 tokens_used=85,
             )
+        if any(kw in lower for kw in ("requisition status", "pending requisition")) and (
+            "erp.get_requisition_status" in available
+        ):
+            return LLMResponse(
+                tool_calls=[_make_call("erp.get_requisition_status", {})],
+                model_used=self.PROFILE_BASELINE,
+                tokens_used=90,
+            )
         if "requisition" in lower:
             return LLMResponse(
                 tool_calls=[
@@ -554,10 +735,21 @@ class OfflineRouter:
                 model_used=self.PROFILE_BASELINE,
                 tokens_used=95,
             )
+        if any(kw in lower for kw in ("forecast", "reorder plan")) and (
+            "erp.forecast_reorder_needs" in available
+        ):
+            return LLMResponse(
+                tool_calls=[_make_call("erp.forecast_reorder_needs", {})],
+                model_used=self.PROFILE_BASELINE,
+                tokens_used=90,
+            )
         if ("ticket" in lower or "escalat" in lower) and "ops.create_escalation_ticket" in available:
             return LLMResponse(
                 tool_calls=[
-                    _make_call("ops.create_escalation_ticket", {"title": prompt[:80], "severity": "medium"})
+                    _make_call(
+                        "ops.create_escalation_ticket",
+                        {"title": prompt[:80], "severity": "medium"},
+                    )
                 ],
                 model_used=self.PROFILE_BASELINE,
                 tokens_used=90,
@@ -568,7 +760,6 @@ class OfflineRouter:
                 model_used=self.PROFILE_BASELINE,
                 tokens_used=90,
             )
-        # Suboptimal single-tool picks (omits city filters and secondary tools)
         if "low" in lower and "erp.get_low_stock_items" in available:
             return LLMResponse(
                 tool_calls=[_make_call("erp.get_low_stock_items", {})],
@@ -602,11 +793,25 @@ class OfflineRouter:
 
 
 class LLMRouter:
-    """Routes chat completions to Vertex AI (via ADC), LiteLLM, or OfflineRouter."""
+    """Routes chat completions to Gemini API, Vertex AI (ADC), LiteLLM, or OfflineRouter."""
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        *,
+        circuit_failure_threshold: int = 3,
+        circuit_cooldown_seconds: float = 30.0,
+    ) -> None:
         self.offline = OfflineRouter()
+        self.gemini = GeminiAPIClient()
         self.vertex = VertexADCClient()
+        self.circuit_breaker = ModelCircuitBreaker(
+            failure_threshold=circuit_failure_threshold,
+            cooldown_seconds=circuit_cooldown_seconds,
+        )
+
+    def circuit_status(self) -> dict[str, dict[str, Any]]:
+        """Expose per-model circuit breaker state for `/v1/metrics`."""
+        return self.circuit_breaker.status()
 
     @staticmethod
     def _parse_litellm_response(
@@ -686,7 +891,16 @@ class LLMRouter:
                 if model.startswith("ollama/"):
                     kwargs["api_base"] = ollama_api_base
                 return await litellm.acompletion(**kwargs)
+            except NonRetryableLLMError:
+                raise
             except Exception as exc:
+                status_code = getattr(exc, "status_code", None)
+                if status_code in NON_RETRYABLE_STATUS_CODES:
+                    raise NonRetryableLLMError(
+                        f"LiteLLM '{model}' HTTP {status_code} (non-retryable): {exc}",
+                        status_code=int(status_code),
+                        provider="litellm",
+                    ) from exc
                 last_exc = exc
                 if attempt < max_retries:
                     delay = min(4.0, 0.5 * (2**attempt))
@@ -707,9 +921,33 @@ class LLMRouter:
         timeout: float,
         max_retries: int,
         ollama_api_base: str,
+        llm_mode: str,
+        gemini_api_key: str,
         fallback_triggered: bool,
     ) -> LLMResponse:
-        if is_vertex_gemini_model(model):
+        use_gemini_api = llm_mode == "gemini_api" or (
+            llm_mode != "vertex_adc"
+            and bool(gemini_api_key.strip())
+            and is_gemini_model(model)
+        )
+        if use_gemini_api:
+            res = await self.gemini.generate(
+                model=model,
+                messages=messages,
+                tools=sanitized_tools,
+                timeout=timeout,
+                max_retries=max_retries,
+            )
+            return LLMResponse(
+                content=str(res.get("content") or ""),
+                tool_calls=list(res.get("tool_calls") or []),
+                model_used=str(res.get("model_used") or model),
+                fallback_triggered=fallback_triggered,
+                tokens_used=int(res.get("tokens_used") or 0),
+                cost_usd=float(res.get("cost_usd") or 0.0),
+            )
+
+        if llm_mode == "vertex_adc" or is_vertex_gemini_model(model):
             res = await self.vertex.generate(
                 model=model,
                 messages=messages,
@@ -744,10 +982,11 @@ class LLMRouter:
         tools: list[dict[str, Any]] | None = None,
         model: str | None = None,
     ) -> LLMResponse:
-        """Generate assistant response or tool calls using OfflineRouter, Vertex ADC, or LiteLLM."""
+        """Generate assistant response or tool calls with circuit breaker and model fallback."""
         settings = get_settings()
         requested_model = (model or "").strip() or None
         llm_mode = settings.llm_mode.strip().lower()
+        gemini_api_key = str(getattr(settings, "gemini_api_key", "") or "")
 
         if requested_model and requested_model.startswith("offline/"):
             return self.offline.generate(messages=messages, tools=tools, model=requested_model)
@@ -758,27 +997,57 @@ class LLMRouter:
         fallback = settings.fallback_model
         sanitized_tools = _sanitize_tools_for_llm(tools)
 
+        primary_allowed = self.circuit_breaker.allow_request(primary)
+        if primary_allowed:
+            try:
+                resp = await self._invoke_remote_model(
+                    model=primary,
+                    messages=messages,
+                    sanitized_tools=sanitized_tools,
+                    timeout=settings.llm_timeout_seconds,
+                    max_retries=settings.llm_max_retries,
+                    ollama_api_base=settings.ollama_api_base,
+                    llm_mode=llm_mode,
+                    gemini_api_key=gemini_api_key,
+                    fallback_triggered=False,
+                )
+                self.circuit_breaker.record_success(primary)
+                return resp
+            except Exception as primary_exc:
+                self.circuit_breaker.record_failure(primary, str(primary_exc))
+                if not fallback or fallback == primary:
+                    raise
+                logger.error(
+                    f"Primary model '{primary}' failed ({primary_exc}); "
+                    f"falling back to '{fallback}'."
+                )
+        else:
+            if not fallback or fallback == primary:
+                raise RuntimeError(f"Circuit breaker is open for model '{primary}'.")
+            logger.warning(
+                f"Circuit breaker open for primary model '{primary}'; "
+                f"routing directly to fallback '{fallback}'."
+            )
+
+        if not self.circuit_breaker.allow_request(fallback):
+            raise RuntimeError(
+                f"Circuit breaker open for both primary '{primary}' and fallback '{fallback}'."
+            )
+
         try:
-            return await self._invoke_remote_model(
-                model=primary,
-                messages=messages,
-                sanitized_tools=sanitized_tools,
-                timeout=settings.llm_timeout_seconds,
-                max_retries=settings.llm_max_retries,
-                ollama_api_base=settings.ollama_api_base,
-                fallback_triggered=False,
-            )
-        except Exception as primary_exc:
-            logger.error(
-                f"Primary model '{primary}' failed after retries ({primary_exc}); "
-                f"falling back to '{fallback}'."
-            )
-            return await self._invoke_remote_model(
+            fb_resp = await self._invoke_remote_model(
                 model=fallback,
                 messages=messages,
                 sanitized_tools=sanitized_tools,
                 timeout=settings.llm_timeout_seconds,
                 max_retries=0,
                 ollama_api_base=settings.ollama_api_base,
+                llm_mode=llm_mode,
+                gemini_api_key=gemini_api_key,
                 fallback_triggered=True,
             )
+            self.circuit_breaker.record_success(fallback)
+            return fb_resp
+        except Exception as fb_exc:
+            self.circuit_breaker.record_failure(fallback, str(fb_exc))
+            raise

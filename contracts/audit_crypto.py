@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
+import secrets
 from typing import Any, Mapping, Sequence
 
 from .models import AuditVerifyResult
@@ -19,8 +21,9 @@ def compute_entry_hash(
     outcome: str,
     result_summary: str,
     timestamp_iso: str,
+    hmac_key: str | None = None,
 ) -> str:
-    """Compute deterministic SHA-256 hash linking an audit record to its predecessor."""
+    """Compute deterministic SHA-256 or HMAC-SHA256 hash linking an audit record to its predecessor."""
     payload = {
         "prev_hash": prev_hash,
         "tenant_id": tenant_id,
@@ -33,10 +36,19 @@ def compute_entry_hash(
         "timestamp_iso": timestamp_iso,
     }
     canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    if hmac_key:
+        return hmac.new(
+            hmac_key.encode("utf-8"),
+            canonical.encode("utf-8"),
+            hashlib.sha256,
+        ).hexdigest()
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
-def verify_audit_chain(entries: Sequence[Mapping[str, Any]]) -> AuditVerifyResult:
+def verify_audit_chain(
+    entries: Sequence[Mapping[str, Any]],
+    hmac_key: str | None = None,
+) -> AuditVerifyResult:
     """Verify hash-chain integrity across ordered audit entries (oldest -> newest)."""
     total = len(entries)
     if total == 0:
@@ -46,7 +58,7 @@ def verify_audit_chain(entries: Sequence[Mapping[str, Any]]) -> AuditVerifyResul
     checked = 0
     for row in entries:
         entry_id = int(row["id"])
-        if row["prev_hash"] != expected_prev:
+        if str(row["prev_hash"]) != expected_prev:
             return AuditVerifyResult(
                 valid=False,
                 total_entries=total,
@@ -65,8 +77,9 @@ def verify_audit_chain(entries: Sequence[Mapping[str, Any]]) -> AuditVerifyResul
             outcome=str(row["outcome"]),
             result_summary=str(row["result"]),
             timestamp_iso=str(row["timestamp_iso"]),
+            hmac_key=hmac_key,
         )
-        if row["entry_hash"] != recomputed:
+        if not secrets.compare_digest(str(row["entry_hash"]), recomputed):
             return AuditVerifyResult(
                 valid=False,
                 total_entries=total,

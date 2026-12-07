@@ -1,5 +1,40 @@
-version: "1.0"
+version: "2.0"
 default_outcome: DENY
+
+# Per-tool side-effect classification used by orchestrator (parallel reads vs sequential idempotent writes)
+tool_metadata:
+  erp.get_open_orders:
+    side_effect: read
+  erp.get_sales_summary:
+    side_effect: read
+  erp.check_inventory:
+    side_effect: read
+  erp.get_low_stock_items:
+    side_effect: read
+  erp.list_distributors:
+    side_effect: read
+  erp.get_distributor_profile:
+    side_effect: read
+  erp.get_requisition_status:
+    side_effect: read
+  erp.forecast_reorder_needs:
+    side_effect: read
+  erp.create_requisition:
+    side_effect: write
+  erp.approve_pending_requisition:
+    side_effect: write
+  erp.reject_pending_requisition:
+    side_effect: write
+  knowledge.search_sops:
+    side_effect: read
+  knowledge.get_sop_document:
+    side_effect: read
+  ops.list_tickets:
+    side_effect: read
+  ops.create_escalation_ticket:
+    side_effect: write
+  ops.send_ops_alert:
+    side_effect: write
 
 # Role-based tool allowlists (enforced at both tools/list discovery and tools/call execution)
 role_tools:
@@ -8,6 +43,8 @@ role_tools:
     - "erp.get_sales_summary"
     - "erp.check_inventory"
     - "erp.get_low_stock_items"
+    - "erp.get_requisition_status"
+    - "erp.forecast_reorder_needs"
     - "knowledge.search_sops"
     - "knowledge.get_sop_document"
   sales_rep:
@@ -15,7 +52,10 @@ role_tools:
     - "erp.get_sales_summary"
     - "erp.check_inventory"
     - "erp.get_low_stock_items"
+    - "erp.list_distributors"
     - "erp.get_distributor_profile"
+    - "erp.get_requisition_status"
+    - "erp.forecast_reorder_needs"
     - "knowledge.search_sops"
     - "knowledge.get_sop_document"
     - "ops.create_escalation_ticket"
@@ -25,7 +65,10 @@ role_tools:
     - "erp.get_sales_summary"
     - "erp.check_inventory"
     - "erp.get_low_stock_items"
+    - "erp.list_distributors"
     - "erp.get_distributor_profile"
+    - "erp.get_requisition_status"
+    - "erp.forecast_reorder_needs"
     - "erp.create_requisition"
     - "knowledge.search_sops"
     - "knowledge.get_sop_document"
@@ -62,10 +105,17 @@ rules:
         - "DROP TABLE"
         - "DELETE FROM"
         - "TRUNCATE "
-        - "--"
         - ";--"
+        - "UNION SELECT"
     outcome: DENY
     reason: "Argument payload triggered deterministic injection guardrail."
+
+  - id: "R-ROLE"
+    description: "Deny tools not permitted by caller's role_tools allowlist"
+    match:
+      role_authorized: false
+    outcome: DENY
+    reason: "Caller role is not authorized to invoke this tool."
 
   - id: "R-101"
     description: "Purchase requisitions exceeding quantity 10000 are denied outright (hard cap)"

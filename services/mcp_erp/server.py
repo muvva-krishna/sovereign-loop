@@ -13,6 +13,12 @@ from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from contracts.config import get_settings
+from contracts.tenant_auth import (
+    HEADER_NAME,
+    current_signed_context,
+    enforce_mcp_tenant,
+    verify_tenant_context,
+)
 
 from .db import SessionLocal, init_db
 from .models import PurchaseRequisition
@@ -31,15 +37,23 @@ from .tools import (
     list_audit_entries,
     list_low_stock_items,
     list_pending_requisitions,
-    record_audit_entry,
     reject_requisition,
     verify_all_audit_entries,
+)
+from .tools import (
+    forecast_reorder_needs as _forecast_reorder_needs,
 )
 from .tools import (
     get_distributor_profile as _get_distributor_profile,
 )
 from .tools import (
+    get_requisition_status as _get_requisition_status,
+)
+from .tools import (
     get_sales_summary as _get_sales_summary,
+)
+from .tools import (
+    list_distributors as _list_distributors,
 )
 
 
@@ -55,8 +69,27 @@ def _resolve_admin_api_key() -> str:
     return get_settings().admin_api_key
 
 
+def _resolve_context_secret() -> str:
+    if "CONTEXT_SIGNING_SECRET" in os.environ and os.environ["CONTEXT_SIGNING_SECRET"].strip():
+        return os.environ["CONTEXT_SIGNING_SECRET"].strip()
+    if "MCP_API_KEY" in os.environ and os.environ["MCP_API_KEY"].strip():
+        return os.environ["MCP_API_KEY"].strip()
+    return get_settings().effective_context_secret
+
+
+def _require_signed_context() -> bool:
+    if "MCP_REQUIRE_SIGNED_CONTEXT" in os.environ:
+        return os.environ["MCP_REQUIRE_SIGNED_CONTEXT"].strip().lower() in {
+            "1",
+            "true",
+            "yes",
+            "on",
+        }
+    return get_settings().mcp_require_signed_context
+
+
 class MCPAuthMiddleware:
-    """ASGI middleware enforcing MCP_API_KEY on /mcp endpoints (fails closed if unset)."""
+    """ASGI middleware enforcing MCP_API_KEY and optional/required X-Sovereign-Context on /mcp."""
 
     def __init__(self, app: ASGIApp) -> None:
         self.app = app
@@ -87,6 +120,36 @@ class MCPAuthMiddleware:
                     await res(scope, receive, send)
                     return
 
+                signed_header = headers.get(HEADER_NAME)
+                if signed_header:
+                    try:
+                        verified_ctx = verify_tenant_context(
+                            signed_header,
+                            _resolve_context_secret(),
+                        )
+                    except ValueError as exc:
+                        res = JSONResponse(
+                            {"error": f"Invalid signed tenant context: {exc}"},
+                            status_code=401,
+                        )
+                        await res(scope, receive, send)
+                        return
+
+                    ctx_token = current_signed_context.set(verified_ctx)
+                    try:
+                        await self.app(scope, receive, send)
+                    finally:
+                        current_signed_context.reset(ctx_token)
+                    return
+
+                if _require_signed_context():
+                    res = JSONResponse(
+                        {"error": f"Missing required {HEADER_NAME} header"},
+                        status_code=401,
+                    )
+                    await res(scope, receive, send)
+                    return
+
         await self.app(scope, receive, send)
 
 
@@ -94,6 +157,7 @@ class AuthFastMCP(FastMCP):
     """FastMCP subclass wrapping Streamable HTTP transport with MCPAuthMiddleware."""
 
     def streamable_http_app(self) -> Any:
+        init_db()
         app = super().streamable_http_app()
         return MCPAuthMiddleware(app)
 
@@ -101,30 +165,7 @@ class AuthFastMCP(FastMCP):
 _MCP_HOST = os.environ.get("MCP_HOST", "127.0.0.1")
 _MCP_PORT = int(os.environ.get("ERP_MCP_PORT", os.environ.get("MCP_PORT", "8101")))
 
-mcp = AuthFastMCP("sovereign-erp", host=_MCP_HOST, port=_MCP_PORT)
-
-
-def _safe_audit(
-    tenant_id: str,
-    trace_id: str,
-    actor_id: str,
-    tool_name: str,
-    arguments: dict[str, Any],
-    outcome: str,
-    result_summary: str,
-) -> None:
-    try:
-        record_audit_entry(
-            tenant_id=tenant_id or "unknown",
-            trace_id=trace_id or "unknown",
-            actor_id=actor_id or "mcp_client",
-            tool_name=tool_name,
-            arguments_dict=arguments,
-            outcome=outcome,
-            result_summary=result_summary,
-        )
-    except Exception as exc:
-        print(f"[audit] failed to record entry for {tool_name}: {exc}", file=sys.stderr)
+mcp = AuthFastMCP("sovereign-erp", host=_MCP_HOST, port=_MCP_PORT, stateless_http=True)
 
 
 # ---------------------------------------------------------------------------
@@ -147,22 +188,8 @@ def get_open_orders(
     limit: int = 20,
 ) -> list[SalesOrderResponse]:
     """Retrieve tenant-scoped sales orders filtered by status and optional city."""
-    args = {"tenant_id": tenant_id, "status": status, "city": city, "limit": limit}
-    try:
-        result = get_open_sales_orders(tenant_id=tenant_id, status=status, city=city, limit=limit)
-        _safe_audit(
-            tenant_id,
-            "mcp",
-            "mcp_client",
-            "get_open_orders",
-            args,
-            "SUCCESS",
-            f"Returned {len(result)} orders",
-        )
-        return result
-    except Exception as exc:
-        _safe_audit(tenant_id, "mcp", "mcp_client", "get_open_orders", args, "ERROR", f"FAILED: {exc}")
-        raise
+    tenant_id = enforce_mcp_tenant(tenant_id, require_signed=_require_signed_context())
+    return get_open_sales_orders(tenant_id=tenant_id, status=status, city=city, limit=limit)
 
 
 @mcp.tool(
@@ -175,22 +202,8 @@ def get_open_orders(
 )
 def get_sales_summary(tenant_id: str, group_by: str = "city") -> SalesSummaryResponse:
     """Return aggregated order count and revenue by city or status for a tenant."""
-    args = {"tenant_id": tenant_id, "group_by": group_by}
-    try:
-        result = _get_sales_summary(tenant_id=tenant_id, group_by=group_by)
-        _safe_audit(
-            tenant_id,
-            "mcp",
-            "mcp_client",
-            "get_sales_summary",
-            args,
-            "SUCCESS",
-            f"orders={result.total_orders}, revenue={result.total_revenue}",
-        )
-        return result
-    except Exception as exc:
-        _safe_audit(tenant_id, "mcp", "mcp_client", "get_sales_summary", args, "ERROR", f"FAILED: {exc}")
-        raise
+    tenant_id = enforce_mcp_tenant(tenant_id, require_signed=_require_signed_context())
+    return _get_sales_summary(tenant_id=tenant_id, group_by=group_by)
 
 
 @mcp.tool(
@@ -203,22 +216,8 @@ def get_sales_summary(tenant_id: str, group_by: str = "city") -> SalesSummaryRes
 )
 def check_inventory(tenant_id: str, material_id: str) -> InventoryCheckResponse:
     """Check the inventory level for a specific tenant-scoped material ID."""
-    args = {"tenant_id": tenant_id, "material_id": material_id}
-    try:
-        result = check_inventory_level(tenant_id=tenant_id, material_id=material_id)
-        _safe_audit(
-            tenant_id,
-            "mcp",
-            "mcp_client",
-            "check_inventory",
-            args,
-            "SUCCESS",
-            f"material={material_id}, qty={result.quantity_on_hand}",
-        )
-        return result
-    except Exception as exc:
-        _safe_audit(tenant_id, "mcp", "mcp_client", "check_inventory", args, "ERROR", f"FAILED: {exc}")
-        raise
+    tenant_id = enforce_mcp_tenant(tenant_id, require_signed=_require_signed_context())
+    return check_inventory_level(tenant_id=tenant_id, material_id=material_id)
 
 
 @mcp.tool(
@@ -235,22 +234,48 @@ def get_low_stock_items(
     limit: int = 20,
 ) -> list[InventoryCheckResponse]:
     """List tenant inventory items below their reorder point, optionally filtered by city."""
-    args = {"tenant_id": tenant_id, "city": city, "limit": limit}
-    try:
-        result = list_low_stock_items(tenant_id=tenant_id, city=city, limit=limit)
-        _safe_audit(
-            tenant_id,
-            "mcp",
-            "mcp_client",
-            "get_low_stock_items",
-            args,
-            "SUCCESS",
-            f"Returned {len(result)} low-stock items",
-        )
-        return result
-    except Exception as exc:
-        _safe_audit(tenant_id, "mcp", "mcp_client", "get_low_stock_items", args, "ERROR", f"FAILED: {exc}")
-        raise
+    tenant_id = enforce_mcp_tenant(tenant_id, require_signed=_require_signed_context())
+    return list_low_stock_items(tenant_id=tenant_id, city=city, limit=limit)
+
+
+@mcp.tool(
+    annotations=ToolAnnotations(
+        readOnlyHint=True,
+        destructiveHint=False,
+        idempotentHint=True,
+        openWorldHint=False,
+    )
+)
+def forecast_reorder_needs(
+    tenant_id: str,
+    city: str | None = None,
+    lead_time_days: int = 14,
+) -> list[dict[str, Any]]:
+    """Forecast recommended reorder quantities, estimated costs, and urgency for low-stock SKUs."""
+    tenant_id = enforce_mcp_tenant(tenant_id, require_signed=_require_signed_context())
+    return _forecast_reorder_needs(
+        tenant_id=tenant_id,
+        city=city,
+        lead_time_days=lead_time_days,
+    )
+
+
+@mcp.tool(
+    annotations=ToolAnnotations(
+        readOnlyHint=True,
+        destructiveHint=False,
+        idempotentHint=True,
+        openWorldHint=False,
+    )
+)
+def list_distributors(
+    tenant_id: str,
+    city: str | None = None,
+    limit: int = 10,
+) -> list[DistributorProfileResponse]:
+    """List tenant-scoped distributors ranked by credit limit descending (optionally filtered by city)."""
+    tenant_id = enforce_mcp_tenant(tenant_id, require_signed=_require_signed_context())
+    return _list_distributors(tenant_id=tenant_id, city=city, limit=limit)
 
 
 @mcp.tool(
@@ -263,30 +288,8 @@ def get_low_stock_items(
 )
 def get_distributor_profile(tenant_id: str, distributor_id: str) -> DistributorProfileResponse:
     """Retrieve a tenant-scoped distributor profile including contact and GSTIN details."""
-    args = {"tenant_id": tenant_id, "distributor_id": distributor_id}
-    try:
-        result = _get_distributor_profile(tenant_id=tenant_id, distributor_id=distributor_id)
-        _safe_audit(
-            tenant_id,
-            "mcp",
-            "mcp_client",
-            "get_distributor_profile",
-            args,
-            "SUCCESS",
-            f"Returned distributor {distributor_id}",
-        )
-        return result
-    except Exception as exc:
-        _safe_audit(
-            tenant_id,
-            "mcp",
-            "mcp_client",
-            "get_distributor_profile",
-            args,
-            "ERROR",
-            f"FAILED: {exc}",
-        )
-        raise
+    tenant_id = enforce_mcp_tenant(tenant_id, require_signed=_require_signed_context())
+    return _get_distributor_profile(tenant_id=tenant_id, distributor_id=distributor_id)
 
 
 @mcp.tool(
@@ -306,36 +309,39 @@ def create_requisition(
     trace_id: str = "unknown",
 ) -> PurchaseRequisitionResponse:
     """Create a pending_approval purchase requisition (approval_token is withheld)."""
-    args = {
-        "tenant_id": tenant_id,
-        "material_id": material_id,
-        "quantity": quantity,
-        "requested_by": requested_by,
-        "idempotency_key": idempotency_key,
-        "trace_id": trace_id,
-    }
-    try:
-        req = create_purchase_requisition(
-            tenant_id=tenant_id,
-            material_id=material_id,
-            quantity=quantity,
-            requested_by=requested_by,
-            idempotency_key=idempotency_key,
-            trace_id=trace_id,
-        )
-        _safe_audit(
-            tenant_id,
-            trace_id,
-            requested_by,
-            "create_requisition",
-            args,
-            "PENDING_APPROVAL",
-            f"requisition_id={req.requisition_id}, cached_idempotent={req.cached_idempotent}",
-        )
-        return req
-    except Exception as exc:
-        _safe_audit(tenant_id, trace_id, requested_by, "create_requisition", args, "ERROR", f"FAILED: {exc}")
-        raise
+    tenant_id = enforce_mcp_tenant(tenant_id, require_signed=_require_signed_context())
+    return create_purchase_requisition(
+        tenant_id=tenant_id,
+        material_id=material_id,
+        quantity=quantity,
+        requested_by=requested_by,
+        idempotency_key=idempotency_key,
+        trace_id=trace_id,
+    )
+
+
+@mcp.tool(
+    annotations=ToolAnnotations(
+        readOnlyHint=True,
+        destructiveHint=False,
+        idempotentHint=True,
+        openWorldHint=False,
+    )
+)
+def get_requisition_status(
+    tenant_id: str,
+    requisition_id: str | None = None,
+    status: str | None = None,
+    limit: int = 20,
+) -> list[PurchaseRequisitionResponse]:
+    """Query tenant-scoped purchase requisitions filtered by requisition_id or status."""
+    tenant_id = enforce_mcp_tenant(tenant_id, require_signed=_require_signed_context())
+    return _get_requisition_status(
+        tenant_id=tenant_id,
+        requisition_id=requisition_id,
+        status=status,
+        limit=limit,
+    )
 
 
 @mcp.tool(
@@ -350,43 +356,16 @@ def approve_pending_requisition(
     tenant_id: str,
     requisition_id: str,
     approved_by: str,
-    approval_token: str,
+    approval_token: str | None = None,
 ) -> PurchaseRequisitionResponse:
-    """Approve a pending purchase requisition using an out-of-band approval_token."""
-    args = {
-        "tenant_id": tenant_id,
-        "requisition_id": requisition_id,
-        "approved_by": approved_by,
-        "approval_token": approval_token,
-    }
-    try:
-        req = approve_requisition(
-            tenant_id=tenant_id,
-            requisition_id=requisition_id,
-            approved_by=approved_by,
-            approval_token=approval_token,
-        )
-        _safe_audit(
-            tenant_id,
-            req.trace_id,
-            approved_by,
-            "approve_pending_requisition",
-            args,
-            "SUCCESS",
-            f"Approved requisition {req.requisition_id}",
-        )
-        return req
-    except Exception as exc:
-        _safe_audit(
-            tenant_id,
-            "mcp",
-            approved_by,
-            "approve_pending_requisition",
-            args,
-            "ERROR",
-            f"FAILED: {exc}",
-        )
-        raise
+    """Approve a pending purchase requisition with separation-of-duties enforcement."""
+    tenant_id = enforce_mcp_tenant(tenant_id, require_signed=_require_signed_context())
+    return approve_requisition(
+        tenant_id=tenant_id,
+        requisition_id=requisition_id,
+        approved_by=approved_by,
+        approval_token=approval_token,
+    )
 
 
 @mcp.tool(
@@ -404,40 +383,13 @@ def reject_pending_requisition(
     reason: str = "",
 ) -> PurchaseRequisitionResponse:
     """Reject a pending purchase requisition."""
-    args = {
-        "tenant_id": tenant_id,
-        "requisition_id": requisition_id,
-        "rejected_by": rejected_by,
-        "reason": reason,
-    }
-    try:
-        req = reject_requisition(
-            tenant_id=tenant_id,
-            requisition_id=requisition_id,
-            rejected_by=rejected_by,
-            reason=reason,
-        )
-        _safe_audit(
-            tenant_id,
-            req.trace_id,
-            rejected_by,
-            "reject_pending_requisition",
-            args,
-            "SUCCESS",
-            f"Rejected requisition {req.requisition_id}",
-        )
-        return req
-    except Exception as exc:
-        _safe_audit(
-            tenant_id,
-            "mcp",
-            rejected_by,
-            "reject_pending_requisition",
-            args,
-            "ERROR",
-            f"FAILED: {exc}",
-        )
-        raise
+    tenant_id = enforce_mcp_tenant(tenant_id, require_signed=_require_signed_context())
+    return reject_requisition(
+        tenant_id=tenant_id,
+        requisition_id=requisition_id,
+        rejected_by=rejected_by,
+        reason=reason,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -448,7 +400,10 @@ def reject_pending_requisition(
 def _check_admin_auth(request: Request) -> JSONResponse | None:
     admin_key = _resolve_admin_api_key()
     if not admin_key:
-        return JSONResponse({"error": "Server configuration error: ADMIN_API_KEY not set"}, status_code=500)
+        return JSONResponse(
+            {"error": "Server configuration error: ADMIN_API_KEY not set"},
+            status_code=500,
+        )
     client_key = request.headers.get("X-Admin-Key")
     if not client_key or not secrets.compare_digest(client_key, admin_key):
         return JSONResponse({"error": "Unauthorized"}, status_code=401)
@@ -496,7 +451,7 @@ async def admin_pending_requisitions(request: Request) -> JSONResponse:
 
 @mcp.custom_route("/admin/requisitions/{requisition_id}/approve", methods=["POST"])
 async def admin_approve_requisition(request: Request) -> JSONResponse:
-    """Admin-only out-of-band approval endpoint."""
+    """Admin-only out-of-band approval endpoint enforcing separation of duties."""
     auth_error = _check_admin_auth(request)
     if auth_error:
         return auth_error
@@ -504,7 +459,8 @@ async def admin_approve_requisition(request: Request) -> JSONResponse:
     requisition_id = request.path_params["requisition_id"]
     body = await _parse_json_body(request)
     approved_by = str(body.get("approved_by") or "admin")
-    approval_token = str(body.get("approval_token") or "")
+    raw_token = body.get("approval_token")
+    approval_token: str | None = str(raw_token) if raw_token is not None else None
     explicit_tenant = body.get("tenant_id") or request.query_params.get("tenant_id")
 
     try:
@@ -515,18 +471,17 @@ async def admin_approve_requisition(request: Request) -> JSONResponse:
             approved_by=approved_by,
             approval_token=approval_token,
         )
-        _safe_audit(
-            tenant_id,
-            req.trace_id,
-            approved_by,
-            "admin_approve_requisition",
-            {"tenant_id": tenant_id, "requisition_id": requisition_id, "approval_token": approval_token},
-            "APPROVED",
-            f"Admin approved {requisition_id}",
-        )
         return JSONResponse(req.model_dump(mode="json"))
+    except PermissionError as exc:
+        return JSONResponse({"error": str(exc)}, status_code=403)
     except ValueError as exc:
-        status_code = 404 if "not found" in str(exc).lower() else 400
+        msg = str(exc).lower()
+        if "not found" in msg:
+            status_code = 404
+        elif "cannot be approved" in msg:
+            status_code = 409
+        else:
+            status_code = 400
         return JSONResponse({"error": str(exc)}, status_code=status_code)
 
 
@@ -551,18 +506,15 @@ async def admin_reject_requisition(request: Request) -> JSONResponse:
             rejected_by=rejected_by,
             reason=reason,
         )
-        _safe_audit(
-            tenant_id,
-            req.trace_id,
-            rejected_by,
-            "admin_reject_requisition",
-            {"tenant_id": tenant_id, "requisition_id": requisition_id, "reason": reason},
-            "REJECTED",
-            f"Admin rejected {requisition_id}",
-        )
         return JSONResponse(req.model_dump(mode="json"))
     except ValueError as exc:
-        status_code = 404 if "not found" in str(exc).lower() else 400
+        msg = str(exc).lower()
+        if "not found" in msg:
+            status_code = 404
+        elif "cannot be rejected" in msg:
+            status_code = 409
+        else:
+            status_code = 400
         return JSONResponse({"error": str(exc)}, status_code=status_code)
 
 
@@ -585,11 +537,12 @@ async def admin_audit_log(request: Request) -> JSONResponse:
 
 @mcp.custom_route("/admin/audit/verify", methods=["GET"])
 async def admin_audit_verify(request: Request) -> JSONResponse:
-    """Admin-only endpoint verifying SHA-256 hash-chain integrity across all audit entries."""
+    """Admin-only endpoint verifying per-tenant SHA-256/HMAC hash-chain integrity."""
     auth_error = _check_admin_auth(request)
     if auth_error:
         return auth_error
-    result = verify_all_audit_entries()
+    tenant_id = request.query_params.get("tenant_id")
+    result = verify_all_audit_entries(tenant_id=tenant_id)
     return JSONResponse(result.model_dump())
 
 

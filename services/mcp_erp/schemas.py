@@ -85,6 +85,7 @@ class PurchaseRequisitionResponse(BaseModel):
     unit_price: float
     total_value: float
     requested_by: str
+    approved_by: str | None = None
     status: str
     rejected_reason: str | None = None
     trace_id: str = "unknown"
